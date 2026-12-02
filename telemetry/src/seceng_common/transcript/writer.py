@@ -19,6 +19,7 @@ from decimal import MAX_PREC, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
+from seceng_common.genai import RecordedModelCalls, model_call_parent
 from seceng_common.json_codec import dumps
 from seceng_common.scrubber import Scrubber
 from seceng_common.transcript.prefix import PrefixEncoder
@@ -143,9 +144,12 @@ class TranscriptWriter:
         max_bytes: int = 256 * 1024 * 1024,
         max_string_bytes: int = 4 * 1024 * 1024,
         tracing: Any = None,
+        traceparent: str | None = None,
+        started_at: datetime | None = None,
     ) -> None:
         self._path, self._scrubber = path, scrubber
         self._tracing = tracing
+        self._model_calls = RecordedModelCalls.configured(traceparent or model_call_parent())
         self._prefix = PrefixEncoder(scrubber)
         self._current_span: ContextVar[str | None] = ContextVar("transcript_span", default=None)
         self._lock = threading.RLock()
@@ -181,7 +185,9 @@ class TranscriptWriter:
             if _ENVELOPE.intersection(self._identifiers):
                 raise ValueError("identifiers overlap the transcript envelope")
             self._identifiers.setdefault("otel.trace_id", None)
-            self._append(meta_type, meta)
+            if started_at is not None:
+                self._started_at -= max(0.0, (datetime.now(UTC) - started_at).total_seconds())
+            self._append(meta_type, meta, timestamp=started_at)
         except Exception:
             self._failed = True
             self._counts["records_dropped"] += 1
@@ -265,7 +271,11 @@ class TranscriptWriter:
                 recorded_at = envelope["ts"]
 
             self._prefix.encode(name, seq, messages, persist)
-            self._summaries.append(_summary(clean, seq, recorded_at))
+            summary = _summary(clean, seq, recorded_at)
+            self._summaries.append(summary)
+            if self._model_calls is not None:
+                with suppress(Exception):
+                    self._model_calls.append(clean, summary)
         else:
             self._line({**clean, **self._envelope(kind, seq, timestamp)}, limit=limit)
         return seq
@@ -475,9 +485,14 @@ class TranscriptWriter:
                     self._failed = True
                     self._counts["records_dropped"] += 1
             self._closed = True
+            if self._model_calls is not None:
+                with suppress(Exception):
+                    self._model_calls.export(self._scrubber)
             return not self._failed
 
-    def account_journal_losses(self, *, dropped: int, strings_cut: int) -> None:
+    def account_journal_losses(
+        self, *, dropped: int, strings_cut: int, missing_calls: int = 0
+    ) -> None:
         """Include upstream journal losses once, before writing the outcome.
 
         Journal records can be dropped or truncated before the writer sees
@@ -488,13 +503,16 @@ class TranscriptWriter:
         if (
             type(dropped) is not int
             or type(strings_cut) is not int
-            or min(dropped, strings_cut) < 0
+            or type(missing_calls) is not int
+            or min(dropped, strings_cut, missing_calls) < 0
         ):
             raise ValueError("invalid journal counters")
         with self._lock:
             if self._closed or self._journal_accounted:
                 raise ValueError("journal counters already accounted or transcript closed")
             self._counts["records_dropped"] += dropped
+            self._counts["llm_calls"] += missing_calls
+            self._counts["calls_without_cost"] += missing_calls
             self._counts["strings_cut"] += strings_cut
             self._journal_accounted = True
 

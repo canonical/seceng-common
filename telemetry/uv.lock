@@ -550,10 +550,13 @@ wheels = [
 
 [[package]]
 name = "seceng-telemetry"
-version = "0.1.0.dev93"
+version = "0.1.0.dev94"
 source = { editable = "." }
 
 [package.optional-dependencies]
+relay = [
+    { name = "httpx" },
+]
 temporal = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-common" },
@@ -582,6 +585,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", marker = "extra == 'relay'", specifier = ">=0.27,<0.29" },
     { name = "opentelemetry-api", marker = "extra == 'temporal'", specifier = ">=1.45.2,<1.46" },
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
     { name = "opentelemetry-exporter-otlp-proto-common", marker = "extra == 'temporal'", specifier = ">=1.45.2,<1.46" },
@@ -590,7 +594,7 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
     { name = "temporalio", marker = "extra == 'temporal'", specifier = ">=1.8,<2" },
 ]
-provides-extras = ["tracing", "temporal"]
+provides-extras = ["relay", "tracing", "temporal"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -26,6 +26,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from seceng_common.export_metrics import exports
+from seceng_common.genai import RecordedModelCalls
 from seceng_common.schema import operational_attributes
 from seceng_common.scrubber import Scrubber
 from seceng_common.worker_io import worker_io_tracing
@@ -138,6 +139,9 @@ class Tracing:
         self._shutdown_lock = threading.Lock()
         self._shutdown_thread: threading.Thread | None = None
         self._shutdown_failed = False
+
+    def export_model_calls(self, calls: RecordedModelCalls) -> None:
+        calls.send(self._tracer)
 
     def force_flush(self, timeout_millis: int = 1000) -> bool:
         try:
