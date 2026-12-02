@@ -550,7 +550,7 @@ wheels = [
 
 [[package]]
 name = "seceng-telemetry"
-version = "0.1.0.dev94"
+version = "0.1.0.dev95"
 source = { editable = "." }
 
 [package.optional-dependencies]

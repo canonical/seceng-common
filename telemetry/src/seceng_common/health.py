@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,99}\Z")
-_OUTCOMES = frozenset({"success", "failure", "cancelled", "unknown"})
+STEP_OUTCOMES = frozenset({"success", "failure", "needs_human_input", "cancelled", "unknown"})
 _MAX_BYTES = 16384
 
 
@@ -28,6 +28,7 @@ def write_health_file(
     last_polls: dict[str, datetime | None] | None = None,
     last_step_outcome: str | None = None,
     last_error_class: str | None = None,
+    task_queues: list[str] | None = None,
 ) -> bool:
     """Publish a content-free snapshot; failure never propagates to the worker.
 
@@ -43,7 +44,7 @@ def write_health_file(
             for name, value in dependencies.items()
         ):
             raise ValueError("invalid dependencies")
-        if last_step_outcome is not None and last_step_outcome not in _OUTCOMES:
+        if last_step_outcome is not None and last_step_outcome not in STEP_OUTCOMES:
             raise ValueError("invalid step outcome")
         if last_error_class is not None and (
             not isinstance(last_error_class, str) or not _NAME.fullmatch(last_error_class)
@@ -76,6 +77,14 @@ def write_health_file(
             "last_step_outcome": last_step_outcome,
             "last_error_class": last_error_class,
         }
+        if task_queues is not None:
+            if (
+                not isinstance(task_queues, list)
+                or len(task_queues) > 32
+                or not all(isinstance(q, str) and _NAME.fullmatch(q) for q in task_queues)
+            ):
+                raise ValueError("invalid queues")
+            report["task_queues"] = list(task_queues)
         encoded = json.dumps(report, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > _MAX_BYTES:
             raise ValueError("health report too large")
@@ -135,6 +144,7 @@ class LocalHealthReporter:
                 last_polls=polls,
                 last_step_outcome=report.get("last_step_outcome"),
                 last_error_class=report.get("last_error_class"),
+                task_queues=report.get("task_queues"),
             )
         except Exception:
             return False

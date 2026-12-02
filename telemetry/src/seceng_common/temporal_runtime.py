@@ -75,6 +75,7 @@ def create_temporal_runtime(prometheus_port: str | int | None = None) -> Runtime
     try:
         runtime = Runtime(
             telemetry=TelemetryConfig(
+                attach_service_name=False,
                 logging=logging_config,
                 metrics=PrometheusConfig(bind_address=f"0.0.0.0:{port}") if port else None,
             )

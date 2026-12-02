@@ -1,0 +1,68 @@
+"""A health file affects charm status independently of supervisor metric ownership."""
+
+import datetime
+import json
+import pathlib
+import sys
+from types import ModuleType
+from typing import Any
+
+import ops
+import pytest
+from ops import testing
+
+from charmlibs.seceng.cos import observe_release
+from charmlibs.seceng.supervisor_scrape import render
+from charmlibs.seceng.systemd import SystemDService
+
+
+def test_missing_stale_and_fresh_health_do_not_duplicate_native_gauges(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'worker-health.json'
+
+    class Provider(ops.Object):
+        def __init__(self, charm: ops.CharmBase, **kwargs: Any) -> None:
+            super().__init__(charm, 'fixture-provider')
+
+    library = ModuleType('fixture')
+    monkeypatch.setattr(library, 'COSAgentProvider', Provider, raising=False)
+    monkeypatch.setitem(sys.modules, 'charms.grafana_agent.v0.cos_agent', library)
+
+    class Charm(ops.CharmBase):
+        def __init__(self, framework: ops.Framework) -> None:
+            super().__init__(framework)
+            self.cos_agent = observe_release(
+                self,
+                root=tmp_path,
+                service=SystemDService('fixture-health'),
+                worker='fixture',
+                endpoints=[],
+                health_file=path,
+            )
+
+    ctx = testing.Context(Charm, meta={'name': 'fixture', 'provides': {'cos-agent': {'interface': 'cos_agent'}}})
+
+    def status() -> ops.StatusBase:
+        return ctx.run(ctx.on.collect_unit_status(), testing.State()).unit_status
+
+    assert isinstance(status(), ops.WaitingStatus)
+    report = {
+        'schema_version': 'vmp.worker-health.v1',
+        'updated_at': '2000-01-01T00:00:00Z',
+        'preflight_ok': True,
+        'dependencies': {'database': True},
+        'task_queues': [],
+        'last_polls': {},
+    }
+    path.write_text(json.dumps(report))
+    assert isinstance(status(), ops.WaitingStatus)
+    report['updated_at'] = datetime.datetime.now(datetime.UTC).isoformat()
+    report['preflight_ok'] = False
+    path.write_text(json.dumps(report))
+    assert isinstance(status(), ops.BlockedStatus)
+    monkeypatch.setattr(SystemDService, 'restart_count', lambda _: 4)
+    assert render('vmp', 'fixture', SystemDService('fixture-health'), None).splitlines() == [
+        b'# TYPE vmp_worker_restarts_total counter',
+        b'vmp_worker_restarts_total{worker="fixture"} 4',
+    ]
