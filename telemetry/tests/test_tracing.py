@@ -1,10 +1,12 @@
 """Linked traces contain identifiers only and export off the caller's path."""
 
 import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.trace.v1.trace_pb2 import Status
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -13,6 +15,8 @@ from opentelemetry.trace import StatusCode
 
 from seceng_common.scrubber import Scrubber
 from seceng_common.tracing import LocalSpanExporter, Tracing, local_tracing
+from seceng_common.transcript.writer import TranscriptWriter
+from seceng_common.worker_io import worker_io_tracing
 
 
 def test_step_trace_links_anchor_and_children_without_recording_exception_content():
@@ -148,7 +152,8 @@ def test_exporter_never_follows_collector_redirects():
             thread.join()
 
 
-def test_real_otlp_batch_omits_environment_headers_and_private_content(monkeypatch):
+@pytest.fixture
+def otlp_receiver():
     bodies: list[bytes] = []
     headers: list[dict[str, str]] = []
 
@@ -162,13 +167,22 @@ def test_real_otlp_batch_omits_environment_headers_and_private_content(monkeypat
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1/traces", bodies, headers
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_real_otlp_batch_omits_environment_headers_and_private_content(monkeypatch, otlp_receiver):
+    endpoint, bodies, headers = otlp_receiver
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=fixture-private-token")
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "secret=fixture-private-resource")
     tracing, exporter = local_tracing(
-        f"http://127.0.0.1:{server.server_port}/v1/traces",
+        endpoint,
         service_name="test-worker",
         scrubber=Scrubber([]),
         allowed_names=frozenset({"step"}),
@@ -185,6 +199,92 @@ def test_real_otlp_batch_omits_environment_headers_and_private_content(monkeypat
         assert "Authorization" not in headers[0]
     finally:
         tracing.shutdown()
-        server.shutdown()
-        server.server_close()
-        thread.join()
+
+
+@pytest.mark.parametrize("supplied_tracer", [False, True], ids=["standalone", "worker-tracer"])
+def test_recorded_model_calls_send_only_versioned_operational_attributes(
+    otlp_receiver, monkeypatch, tmp_path, supplied_tracer
+):
+    endpoint, bodies, _ = otlp_receiver
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint)
+    monkeypatch.setenv("VMP_METRICS_MODEL_ALLOWLIST", "fixture/model")
+    monkeypatch.setenv("VMP_METRICS_ROLE_ALLOWLIST", "reviewer")
+    parent = "00-11111111111111111111111111111111-2222222222222222-01"
+    with ExitStack() as stack:
+        if supplied_tracer:
+            provider = TracerProvider(
+                resource=Resource({"service.name": "fixture-worker"}), shutdown_on_exit=False
+            )
+            stack.callback(provider.shutdown)
+            provider.add_span_processor(SimpleSpanProcessor(LocalSpanExporter(endpoint)))
+            stack.enter_context(worker_io_tracing(provider.get_tracer("seceng-telemetry")))
+        writer = TranscriptWriter(
+            tmp_path / "transcript.gz", Scrubber(), {}, {}, traceparent=parent
+        )
+        call = {
+            "conversation": "fixture-private-thread",
+            "messages": [{"role": "user", "content": "fixture-private-prompt"}],
+            "role": "reviewer",
+            "parameters": {"model": "openrouter/fixture/model"},
+            "generation_id": "gen-123-fixture",
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "response": {"content": "fixture-private-answer"},
+            "latency_seconds": 0.5,
+            "vmp.schema_version": "fixture-private-forged-version",
+        }
+        assert writer.emit("llm_call", call) == 1
+        assert (
+            writer.emit(
+                "llm_call",
+                {
+                    **call,
+                    "role": "fixture-private-role",
+                    "parameters": {"model": "fixture-private-model"},
+                    "generation_id": "fixture-private-id",
+                    "response": None,
+                    "error_class": "FixtureError",
+                    "error_message": "fixture-private-error",
+                },
+            )
+            == 2
+        )
+        assert writer.finish("failure")
+
+    resources = [
+        resource
+        for body in bodies
+        for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+    ]
+    assert {
+        attr.value.string_value
+        for resource in resources
+        for attr in resource.resource.attributes
+        if attr.key == "service.name"
+    } == {"fixture-worker" if supplied_tracer else "seceng-model-calls"}
+    scopes = [scope for resource in resources for scope in resource.scope_spans]
+    assert {scope.scope.name for scope in scopes} == {"seceng-telemetry"}
+    spans = [span for scope in scopes for span in scope.spans]
+    assert [span.name for span in spans] == ["gen_ai.client", "gen_ai.client"]
+    assert [span.status.code for span in spans] == [Status.STATUS_CODE_OK, Status.STATUS_CODE_ERROR]
+    attrs = [
+        {a.key: getattr(a.value, a.value.WhichOneof("value")) for a in span.attributes}
+        for span in spans
+    ]
+    common = {
+        "vmp.schema_version": "1",
+        "gen_ai.usage.input_tokens": 12,
+        "gen_ai.usage.output_tokens": 4,
+    }
+    assert attrs == [
+        {
+            **common,
+            "gen_ai.request.model": "fixture/model",
+            "llm.role": "reviewer",
+            "llm.seq": 1,
+            "gen_ai.response.id": "gen-123-fixture",
+        },
+        {**common, "gen_ai.request.model": "unknown", "llm.role": "unknown", "llm.seq": 2},
+    ]
+    assert all(not span.events and not span.status.message for span in spans)
+    assert not any(b"fixture-private" in body for body in bodies)

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from seceng_common.schema import SCHEMA_VERSION
 from seceng_common.trace_context import valid_traceparent
 
 if TYPE_CHECKING:
@@ -105,6 +106,7 @@ class RecordedModelCalls:
         )
         role = summary.get("role")
         attrs: dict[str, str | int] = {
+            "vmp.schema_version": SCHEMA_VERSION,
             "gen_ai.request.model": model if model in self.models else "unknown",
             "llm.role": role if role in self.roles else "unknown",
             "llm.seq": summary["seq"],
