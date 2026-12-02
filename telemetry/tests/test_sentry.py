@@ -69,11 +69,21 @@ def test_invalid_events_are_dropped_and_sdk_privacy_settings_are_explicit():
     assert options["before_send_transaction"]({"message": "private"}, {}) is None
 
 
-def test_global_processor_survives_later_sentry_initialization():
+def test_global_processor_survives_later_sentry_initialization(monkeypatch):
     import sentry_sdk
+    from sentry_sdk import scope
     from sentry_sdk.transport import Transport
 
     events = []
+    local_marker = "locals-only-fixture"
+    saw_local = []
+
+    def observe_before_redaction(event, _hint):
+        frames = event["exception"]["values"][0]["stacktrace"]["frames"]
+        saw_local.append(
+            any(local_marker in str(f.get("vars", {}).get("local_marker", "")) for f in frames)
+        )
+        return event
 
     class Capture(Transport):
         def capture_event(self, event):
@@ -85,6 +95,9 @@ def test_global_processor_survives_later_sentry_initialization():
                     events.append(item.get_event())
 
     redactor = SentryRedactor(Scrubber(["dummy-secret-value"]), allowed_frames=set())
+    # Isolate the process-wide registrations, including our observer, to this test.
+    monkeypatch.setattr(scope, "global_event_processors", [])
+    scope.add_global_event_processor(observe_before_redaction)
     redactor.install_global_processor()
     with sentry_sdk.init(
         dsn="http://public@localhost/1",
@@ -98,8 +111,11 @@ def test_global_processor_survives_later_sentry_initialization():
             raise ValueError("dummy-secret-value private source")
         except ValueError:
             sentry_sdk.capture_exception()
+    assert saw_local == [True]
     assert len(events) == 1
+    assert events[0]["exception"]["values"] == [{"type": "ValueError"}]
     encoded = json.dumps(events)
+    assert local_marker not in encoded
     assert "dummy-secret-value" not in encoded
     assert "private" not in encoded
     assert "temporal.activity.input" not in encoded
