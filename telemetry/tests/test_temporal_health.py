@@ -50,12 +50,20 @@ def test_concurrent_success_failure_and_cancellation():
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled
-        assert tracker.snapshot() == {"in_flight": 2, "last_error_class": "CancelledError"}
+        assert tracker.snapshot() == {
+            "in_flight": 2,
+            "last_error_class": "CancelledError",
+            "last_step_outcome": "cancelled",
+        }
         release.set()
         assert await success == "success"
         with pytest.raises(ValueError, match="private text"):
             await failure
-        assert tracker.snapshot() == {"in_flight": 0, "last_error_class": "ValueError"}
+        assert tracker.snapshot() == {
+            "in_flight": 0,
+            "last_error_class": "ValueError",
+            "last_step_outcome": "failure",
+        }
         assert entered == ["success", "failure", "cancelled"]
 
     asyncio.run(run())
@@ -71,4 +79,40 @@ def test_unusual_exception_names_do_not_invalidate_a_heartbeat():
 
     with pytest.raises(unusual):
         asyncio.run(tracker.intercept_activity(Next(None)).execute_activity(_input("test")))
-    assert tracker.snapshot() == {"in_flight": 0, "last_error_class": "Other"}
+    assert tracker.snapshot() == {
+        "in_flight": 0,
+        "last_error_class": "Other",
+        "last_step_outcome": "failure",
+    }
+
+
+def test_recognized_status_is_preserved_across_control_results_and_bad_envelopes():
+    class Next(ActivityInboundInterceptor):
+        async def execute_activity(self, input):
+            return input.args[0]
+
+    tracker = ActivityTracker()
+    inbound = tracker.intercept_activity(Next(None))
+    for status, result in [
+        ("success", {"status": "success"}),
+        ("failure", '{"status":"failure","error":"private"}'),
+        ("needs_human_input", b'{"status":"needs_human_input"}'),
+    ]:
+        assert asyncio.run(inbound.execute_activity(_input(result))) == result
+        assert tracker.snapshot()["last_step_outcome"] == status
+        assert tracker.snapshot()["last_error_class"] is None
+    for result in (
+        "success",
+        {"id": "private"},
+        {"status": "private"},
+        {"status": []},
+        b"\xff",
+        "{" * 5000,
+    ):
+        assert asyncio.run(inbound.execute_activity(_input(result))) == result
+        assert tracker.snapshot()["last_step_outcome"] == "needs_human_input"
+    control = ActivityTracker(step_activity_types=frozenset())
+    asyncio.run(
+        control.intercept_activity(Next(None)).execute_activity(_input({"status": "success"}))
+    )
+    assert "last_step_outcome" not in control.snapshot()

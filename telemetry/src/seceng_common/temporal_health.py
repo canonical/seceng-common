@@ -2,15 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import threading
+from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from temporalio import activity
 from temporalio.api.enums.v1 import TaskQueueType
 from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import DescribeTaskQueueRequest
+from temporalio.exceptions import CancelledError
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
+
+from seceng_common.health import STEP_OUTCOMES
+
+
+def _returned_outcome(result: Any) -> str | None:
+    # Some workers return serialized status JSON. Control activities also use
+    # this interceptor; a completion, counter or receipt is not a successful step.
+    try:
+        if isinstance(result, (str, bytes)):
+            if len(result) > 65536:
+                return None
+            result = json.loads(result)
+        value = result.get("status") if isinstance(result, Mapping) else None
+        return value if isinstance(value, str) and value in STEP_OUTCOMES else None
+    except (TypeError, ValueError, RecursionError, UnicodeError):
+        return None
 
 
 class ActivityTracker(Interceptor):
@@ -21,10 +43,12 @@ class ActivityTracker(Interceptor):
     Snapshot access is safe from a heartbeat thread while activities run.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, step_activity_types: frozenset[str] | None = None) -> None:
+        self._step_activity_types = step_activity_types
         self._lock = threading.Lock()
         self._in_flight = 0
         self._last_error_class: str | None = None
+        self._last_step_outcome: str | None = None
         self._last_polls: dict[str, datetime] = {}
 
     def intercept_activity(self, next: ActivityInboundInterceptor) -> ActivityInboundInterceptor:
@@ -34,10 +58,21 @@ class ActivityTracker(Interceptor):
         with self._lock:
             self._in_flight += 1
 
-    def _finish(self, error_class: str | None) -> None:
+    def _finish(self, error_class: str | None, outcome: str | None) -> None:
         with self._lock:
             self._in_flight -= 1
-            self._last_error_class = error_class
+            if error_class or outcome is not None:
+                self._last_error_class = error_class
+            if outcome is not None:
+                self._last_step_outcome = outcome
+
+    def _is_step(self) -> bool:
+        if self._step_activity_types is None:
+            return True
+        try:
+            return activity.info().activity_type in self._step_activity_types
+        except RuntimeError:
+            return False
 
     def record_poll(self, queue: str, timestamp: datetime) -> None:
         """Record a real server-observed poll timestamp, without moving it backwards."""
@@ -63,6 +98,8 @@ class ActivityTracker(Interceptor):
                 result["last_polls"] = {
                     queue: value.isoformat() for queue, value in self._last_polls.items()
                 }
+            if self._last_step_outcome is not None:
+                result["last_step_outcome"] = self._last_step_outcome
             return result
 
 
@@ -103,11 +140,24 @@ class _TrackedActivity(ActivityInboundInterceptor):
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         self._tracker._start()
         error_class = None
+        outcome = None
+        is_step = self._tracker._is_step()
         try:
-            return await self.next.execute_activity(input)
+            result = await self.next.execute_activity(input)
+            if is_step:
+                # Inspecting a custom mapping must never change the activity result.
+                with suppress(Exception):
+                    outcome = _returned_outcome(result)
+            return result
         except BaseException as exc:
             name = type(exc).__name__
             error_class = name if re.fullmatch(r"[A-Za-z0-9_.:/+-]{1,100}", name) else "Other"
+            if is_step:
+                outcome = (
+                    "cancelled"
+                    if isinstance(exc, (asyncio.CancelledError, CancelledError))
+                    else "failure"
+                )
             raise
         finally:
-            self._tracker._finish(error_class)
+            self._tracker._finish(error_class, outcome)
