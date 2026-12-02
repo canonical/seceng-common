@@ -27,7 +27,7 @@ def _count(value: object) -> bool:
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
-def _request(path: str, message: bytes) -> dict:
+def _request(path: str, message: bytes) -> dict[str, typing.Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(1)
         client.connect(path)
