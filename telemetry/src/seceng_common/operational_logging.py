@@ -1,0 +1,283 @@
+"""Content-limited JSON logging primitives for the operational channel."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sys
+import threading
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from datetime import UTC, datetime
+from functools import partial
+from typing import Any
+
+from seceng_common.schema import operational_attributes
+from seceng_common.scrubber import Scrubber
+
+_STANDARD = frozenset(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
+_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\Z")
+STEP_DEBUG_LOGGER = "seceng.step_debug"
+STEP_DEBUG_MESSAGE = "step activity queue wait"
+_SUPPRESSED = "log lines suppressed"
+
+
+_WORKER_COMPONENTS = frozenset(
+    {
+        "worker",
+        "patch-orchestrator",
+        "seceng-intake-agent",
+        "patch-fetcher",
+        "code-fetcher",
+        "code-forensics",
+        "backporting",
+        "patch-review",
+        "build",
+        "patch-applier",
+        "publishing-agent",
+    }
+)
+
+
+class _FieldDropCounter:
+    """Retain counts across handler replacements and publish deltas to the active meter."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._totals: dict[str, int] = {}
+        self._published: dict[str, int] = {}
+        self._owner: object | None = None
+        self._sink: Callable[[str, int], None] | None = None
+
+    def bind(self, component: str) -> Callable[[int], None]:
+        if component not in _WORKER_COMPONENTS:
+            raise ValueError("unknown operational logging component")
+        self._add(component, 0)
+        return partial(self._add, component)
+
+    def _add(self, component: str, count: int) -> None:
+        with self._lock:
+            self._totals[component] = self._totals.get(component, 0) + count
+            self._publish(component)
+
+    def attach(self, owner: object, sink: Callable[[str, int], None]) -> None:
+        with self._lock:
+            if owner is not self._owner:
+                self._owner = owner
+                self._published.clear()
+            self._sink = sink
+            for component in self._totals:
+                self._publish(component)
+
+    def _publish(self, component: str) -> None:
+        if self._sink is None:
+            return
+        total = self._totals[component]
+        previous = self._published.get(component)
+        if previous == total:
+            return
+        try:
+            self._sink(component, total - (previous or 0))
+        except Exception:
+            return
+        self._published[component] = total
+
+
+log_field_drops = _FieldDropCounter()
+
+
+class OperationalFormatter(logging.Formatter):
+    """Emit allowlisted messages and attributes without exception text or arguments.
+
+    Callers register fixed messages at startup. Unrecognised or dynamically
+    formatted messages are replaced so old call sites cannot export content.
+    This helper is not installed automatically.
+    """
+
+    def __init__(
+        self,
+        scrubber: Scrubber,
+        messages: set[str],
+        logger_names: set[str],
+        *,
+        dropped_fields_sink: Callable[[int], None] | None = None,
+    ) -> None:
+        super().__init__()
+        self._scrubber = scrubber
+        self._messages = frozenset(messages) | {_SUPPRESSED}
+        self._logger_names = frozenset(logger_names)
+        self._lock = threading.Lock()
+        self._dropped = 0
+        self._dropped_fields_sink = dropped_fields_sink
+        self._dropped_messages = 0
+
+    @property
+    def dropped_fields(self) -> int:
+        with self._lock:
+            return self._dropped
+
+    @property
+    def dropped_messages(self) -> int:
+        """Count messages replaced by the fixed unclassified message."""
+        with self._lock:
+            return self._dropped_messages
+
+    def format(self, record: logging.LogRecord) -> str:
+        extras = {key: value for key, value in record.__dict__.items() if key not in _STANDARD}
+        fields, dropped = operational_attributes(extras, self._scrubber)
+        if record.exc_info and record.exc_info[0]:
+            error_class = record.exc_info[0].__name__
+            if _NAME.fullmatch(error_class):
+                fields["error.class"] = self._scrubber.text(error_class)
+        message = record.msg if isinstance(record.msg, str) else ""
+        message_dropped = False
+        if message not in self._messages or record.args:
+            message = "unclassified log message"
+            message_dropped = True
+        logger = (
+            record.name
+            if isinstance(record.name, str)
+            and record.name in self._logger_names
+            and _NAME.fullmatch(record.name)
+            else "unknown"
+        )
+        with self._lock:
+            self._dropped += dropped
+            self._dropped_messages += int(message_dropped)
+        if dropped and self._dropped_fields_sink is not None:
+            # The redacted record must still reach the handler during a metrics outage.
+            with suppress(Exception):
+                self._dropped_fields_sink(dropped)
+        result: dict[str, Any] = {
+            "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(),
+            "level": {
+                logging.DEBUG: "DEBUG",
+                logging.INFO: "INFO",
+                logging.WARNING: "WARNING",
+                logging.ERROR: "ERROR",
+                logging.CRITICAL: "CRITICAL",
+            }.get(record.levelno, "OTHER"),
+            "logger": self._scrubber.text(logger),
+            "message": self._scrubber.text(message),
+            **fields,
+        }
+        return json.dumps(result, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+class RateLimitedHandler(logging.StreamHandler):
+    """Bound log volume per registered logger and summarize dropped lines.
+
+    Unregistered names share one budget so arbitrary logger names cannot grow
+    memory without bound. A background thread reports suppression even when
+    the logger becomes idle. Output failures never print the original record.
+    """
+
+    def __init__(
+        self,
+        stream: Any,
+        formatter: OperationalFormatter,
+        logger_names: set[str],
+        *,
+        lines_per_second: int,
+    ) -> None:
+        if type(lines_per_second) is not int or lines_per_second <= 0:
+            raise ValueError("lines_per_second must be positive")
+        super().__init__(stream)
+        self.setFormatter(formatter)
+        self._known = frozenset(logger_names)
+        self._limit = lines_per_second
+        self._buckets: dict[str, tuple[float, int, int]] = {}
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._summarize, name="operational-log-rate", daemon=True
+        )
+        self._thread.start()
+
+    def _report_expired(self, now: float, *, force: bool = False) -> None:
+        for name, (started, _written, suppressed) in list(self._buckets.items()):
+            if force or now - started >= 1:
+                if suppressed:
+                    summary = logging.LogRecord(name, logging.WARNING, "", 0, _SUPPRESSED, (), None)
+                    summary.count = suppressed  # type: ignore[attr-defined]
+                    super().emit(summary)
+                del self._buckets[name]
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            now = time.monotonic()
+            self._report_expired(now)
+            name = (
+                record.name
+                if isinstance(record.name, str) and record.name in self._known
+                else "unknown"
+            )
+            start, written, suppressed = self._buckets.get(name, (now, 0, 0))
+            if written >= self._limit:
+                self._buckets[name] = (start, written, suppressed + 1)
+                return
+            self._buckets[name] = (start, written + 1, suppressed)
+            super().emit(record)
+        except Exception:
+            self.handleError(record)
+
+    def _summarize(self) -> None:
+        while not self._stop_event.wait(0.25):
+            self.acquire()
+            try:
+                self._report_expired(time.monotonic())
+            finally:
+                self.release()
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Do not send unfiltered record details to logging's stderr fallback."""
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self.acquire()
+        try:
+            self._report_expired(time.monotonic(), force=True)
+            super().close()
+        finally:
+            self.release()
+
+
+def install_operational_logging(
+    scrubber: Scrubber,
+    *,
+    messages: set[str],
+    logger_names: set[str],
+    lines_per_second: int,
+    level: int = logging.INFO,
+    stream: Any = None,
+    component: str = "worker",
+    dropped_fields_sink: Callable[[int], None] | None = None,
+) -> RateLimitedHandler:
+    """Replace root handlers with one bounded JSON handler.
+
+    Child loggers with their own handlers or propagation disabled must be
+    configured separately by the application; installing a root handler cannot
+    make those exports safe by itself.
+    """
+    logger_names = logger_names | {STEP_DEBUG_LOGGER}
+    formatter = OperationalFormatter(
+        scrubber,
+        messages | {STEP_DEBUG_MESSAGE},
+        logger_names,
+        dropped_fields_sink=log_field_drops.bind(component)
+        if dropped_fields_sink is None
+        else dropped_fields_sink,
+    )
+    handler = RateLimitedHandler(
+        sys.stdout if stream is None else stream,
+        formatter,
+        logger_names,
+        lines_per_second=lines_per_second,
+    )
+    root = logging.getLogger()
+    for existing in root.handlers[:]:
+        root.removeHandler(existing)
+    root.addHandler(handler)
+    root.setLevel(level)
+    return handler

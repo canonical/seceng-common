@@ -1,0 +1,225 @@
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
+
+from seceng_common.scrubber import Scrubber
+from seceng_common.tracing import Tracing
+from seceng_common.worker_io import (
+    carry_worker_io,
+    command_span,
+    http_span,
+    trace_httpx_client,
+    trace_s3_client,
+    traced_run,
+)
+
+
+def test_real_http_redirects_and_command_failures_get_one_span_each(tmp_path):
+    import httpx
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracing = Tracing(provider, Scrubber([]), allowed_names=frozenset({"activity.step"}))
+    calls = []
+
+    def serve(request):
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            return httpx.Response(302, headers={"Location": "/api/v1/models?token=private-value"})
+        return httpx.Response(200, text="private-response")
+
+    with httpx.Client(transport=httpx.MockTransport(serve), follow_redirects=True) as client:
+        trace_httpx_client(trace_httpx_client(client))
+        with tracing.span("activity.step", {}):
+            assert client.get("https://fixture.test/private-value").text == "private-response"
+            with pytest.raises(subprocess.CalledProcessError):
+                traced_run(["git", "private-value"], cwd=tmp_path, capture_output=True, check=True)
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans] == ["http.request", "http.request", "exec git", "activity.step"]
+    assert [s.attributes["http.response.status_code"] for s in spans[:2]] == [302, 200]
+    assert "url.path" not in spans[0].attributes
+    assert spans[1].attributes["url.path"] == "/api/v1/models"
+    assert spans[2].attributes["process.exit.code"] != 0
+    assert all("private-" not in s.to_json() for s in spans)
+    assert tracing.shutdown()
+
+
+def test_s3_wire_attempt_includes_neither_object_nor_bucket(monkeypatch):
+    boto3 = pytest.importorskip("boto3")
+    from botocore.awsrequest import AWSResponse
+    from botocore.config import Config
+
+    client = boto3.client(
+        "s3",
+        endpoint_url="http://localhost:1",
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+        region_name="us-east-1",
+        config=Config(retries={"total_max_attempts": 2}),
+    )
+    codes = iter((503, 200))
+
+    class Empty:
+        def stream(self, **_kwargs):
+            return iter(())
+
+    monkeypatch.setattr(
+        client._endpoint.http_session,
+        "send",
+        lambda request: AWSResponse(request.url, next(codes), {}, Empty()),
+    )
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracing = Tracing(provider, Scrubber([]), allowed_names=frozenset({"activity.step"}))
+    try:
+        with tracing.span("activity.step", {}):
+            trace_s3_client(trace_s3_client(client)).head_object(
+                Bucket="private-bucket", Key="private-object"
+            )
+        spans = exporter.get_finished_spans()
+        assert [s.attributes["http.response.status_code"] for s in spans[:-1]] == [503, 200]
+        assert all(s.attributes["url.path"] == "/{bucket}/{key}" for s in spans[:-1])
+        assert all("private-" not in s.to_json() for s in spans)
+    finally:
+        client.close()
+        tracing.shutdown()
+
+
+def test_worker_operations_belong_to_the_invocation_that_started_them():
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracing = Tracing(provider, Scrubber([]), allowed_names=frozenset({"activity.step"}))
+    unrelated = ContextVar("unrelated", default=None)
+    secret = "private-fixture"
+
+    def invoke():
+        with (
+            tracing.span("activity.step", {}, new_trace=True) as step,
+            ThreadPoolExecutor(1) as pool,
+        ):
+            unrelated.set(secret)
+
+            def work():
+                assert unrelated.get() is None
+                with http_span(
+                    "GET", f"https://{secret}/api/v1/pipeline/steps/{secret}/status?x={secret}"
+                ) as done:
+                    done(503)
+                with command_span(["git", "diff", secret]) as done:
+                    done(0)
+                with (
+                    pytest.raises(subprocess.CalledProcessError),
+                    command_span(["/usr/bin/lxc", secret]),
+                ):
+                    raise subprocess.CalledProcessError(17, secret, stderr=secret)
+                with command_span([secret, secret]):
+                    pass
+
+            pool.submit(carry_worker_io(work)).result()
+            return int(step.trace_id, 16)
+
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(invoke) for _ in range(2)]
+        ids = {f.result() for f in futures}
+    with http_span("POST", secret), command_span(["git"]):
+        pass
+    all_spans = exporter.get_finished_spans()
+    assert len(ids) == 2 and len(all_spans) == 8
+    for trace_id in ids:
+        spans = {span.name: span for span in all_spans if span.context.trace_id == trace_id}
+        step = spans.pop("activity.step")
+        assert all(s.parent.span_id == step.context.span_id for s in spans.values())
+        http = spans["http.request"]
+        assert http.attributes == {
+            "http.request.method": "GET",
+            "url.path": "/api/v1/pipeline/steps/{step_uid}/status",
+            "http.response.status_code": 503,
+        }
+        assert http.status.status_code == StatusCode.ERROR
+        assert spans["exec git"].attributes == {
+            "process.command_args": ("git", "diff"),
+            "process.exit.code": 0,
+        }
+        assert spans["exec lxc"].attributes == {
+            "process.command_args": ("lxc",),
+            "process.exit.code": 17,
+        }
+        assert spans["exec lxc"].status.status_code == StatusCode.ERROR
+    assert all(secret not in span.to_json() for span in all_spans)
+    assert tracing.shutdown()
+
+
+def test_concurrent_s3_transfer_threads_keep_their_client_owner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Barrier, Thread
+
+    boto3 = pytest.importorskip("boto3")
+    barrier = Barrier(2, timeout=10)
+
+    class Server(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_HEAD(self):
+            barrier.wait()
+            self.send_response(200)
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(b"x")
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracing = Tracing(provider, Scrubber([]), allowed_names=frozenset({"activity.step"}))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def download(index):
+            with tracing.span("activity.step", {}, new_trace=True):
+                client = boto3.client(
+                    "s3",
+                    endpoint_url=f"http://127.0.0.1:{server.server_port}",
+                    aws_access_key_id="fixture",
+                    aws_secret_access_key="fixture",
+                    region_name="us-east-1",
+                )
+                try:
+                    trace_s3_client(client, owned_transfers=True)
+                    client.download_file(
+                        "private-bucket", "private-object", str(tmp_path / str(index))
+                    )
+                finally:
+                    client.close()
+
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(download, range(2)))
+        finally:
+            server.shutdown()
+            thread.join()
+            tracing.shutdown()
+
+    spans = exporter.get_finished_spans()
+    steps = [s for s in spans if s.name == "activity.step"]
+    assert len(steps) == 2 and len(spans) == 6
+    for step in steps:
+        calls = [s for s in spans if s.parent and s.parent.span_id == step.context.span_id]
+        assert [s.attributes["http.request.method"] for s in calls] == ["HEAD", "GET"]
+        assert all(s.context.trace_id == step.context.trace_id for s in calls)
+    assert all("private-" not in s.to_json() for s in spans)
