@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable
 from typing import Literal
 
-Exporter = Literal["otlp", "heartbeat"]
+Exporter = Literal["otlp", "heartbeat", "transcript"]
 Sink = Callable[[Exporter, bool, int], None]
 
 
