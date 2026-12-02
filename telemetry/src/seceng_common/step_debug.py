@@ -1,0 +1,69 @@
+"""Content-free pickup diagnostics scoped to the Temporal activity VMP prepared."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from uuid import UUID
+
+from temporalio import activity
+
+from seceng_common.operational_logging import (
+    STEP_DEBUG_LOGGER,
+    STEP_DEBUG_MESSAGE,
+    RateLimitedHandler,
+)
+
+_ACTIVITY = {
+    "patch_fetcher": "patch_fetcher_activity",
+    "code_fetcher": "code_fetcher_activity",
+    "code_forensics": "code_forensics_activity",
+    "backporting": "backporter",
+    "patch_applier": "patch_applier_activity",
+    "patch_review": "patch_review_activity",
+    "orig_build": "orig_build_activity",
+    "build": "build_activity",
+}
+
+
+def _canonical(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def record_debug_pickup(step_uid: str, response: Mapping[str, object]) -> None:
+    """Report queue latency only when dispatch and VMP's live pickup agree."""
+    if response.get("debug") is not True or not activity.in_activity():
+        return
+    info = activity.info()
+    run_id = response.get("run_id")
+    stage = response.get("stage")
+    if (
+        response.get("step_uid") != step_uid
+        or not _canonical(step_uid)
+        or not _canonical(run_id)
+        or not _canonical(info.workflow_run_id)
+        or not isinstance(stage, str)
+        or _ACTIVITY.get(stage) != info.activity_type
+        or info.activity_id != f"debug-{info.workflow_run_id}-{run_id}-{step_uid}"
+    ):
+        return
+    record = logging.LogRecord(
+        STEP_DEBUG_LOGGER, logging.DEBUG, "", 0, STEP_DEBUG_MESSAGE, (), None
+    )
+    record.__dict__.update(
+        {
+            "vmp.run_id": run_id,
+            "vmp.step_uid": step_uid,
+            "duration_seconds": max(
+                0.0, (info.started_time - info.current_attempt_scheduled_time).total_seconds()
+            ),
+        }
+    )
+    for handler in logging.getLogger().handlers:
+        if isinstance(handler, RateLimitedHandler):
+            handler.handle(record)
