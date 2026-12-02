@@ -93,6 +93,29 @@ def test_is_active_reports_what_systemd_says(fake_subprocess: FakeSubprocess, re
     assert [call.argv for call in recorded] == [['/usr/bin/systemctl', 'is-active', '--quiet', _NAME]]
 
 
+def test_restart_count_reads_systemd_property(fake_subprocess: FakeSubprocess) -> None:
+    recorded = fake_subprocess(lambda _argv: 0, stdout=b'NRestarts=12\nLoadState=loaded\n')
+
+    assert SystemDService(_NAME).restart_count() == 12
+    assert [call.argv for call in recorded] == [['/usr/bin/systemctl', 'show', '--property=LoadState,NRestarts', _NAME]]
+    assert recorded[0].timeout == 2
+
+
+@pytest.mark.parametrize('output', [b'', b'-1\n', b'unknown\n', b'1.5\n', b'\xff', b'4294967296\n', b'9' * 5000])
+def test_restart_count_rejects_invalid_systemd_output(fake_subprocess: FakeSubprocess, output: bytes) -> None:
+    fake_subprocess(lambda _argv: 0, stdout=b'LoadState=loaded\nNRestarts=' + output)
+
+    with pytest.raises(SystemDError, match='invalid restart count'):
+        SystemDService(_NAME).restart_count()
+
+
+def test_restart_count_reports_systemctl_failure(fake_subprocess: FakeSubprocess) -> None:
+    fake_subprocess(lambda _argv: 1, stderr=b'Unit not found\n')
+
+    with pytest.raises(SystemDError, match='failed with exit status 1'):
+        SystemDService(_NAME).restart_count()
+
+
 def test_systemctl_is_bounded_and_free_of_the_charm_virtualenv(
     monkeypatch: pytest.MonkeyPatch, fake_subprocess: FakeSubprocess
 ) -> None:
