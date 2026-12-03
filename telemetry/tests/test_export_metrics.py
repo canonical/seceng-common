@@ -74,6 +74,9 @@ def test_native_batch_export_receipts_and_temporal_counters(monkeypatch):
         buffer = MetricBuffer(100)
         runtime = Runtime(telemetry=TelemetryConfig(metrics=buffer))
         temporal_runtime.attach_export_counters(runtime)
+        temporal_runtime.attach_export_counters(
+            runtime
+        )  # A reconnect on this meter is not a resend.
         send(b"")
         send(b"corrupt receipt")
         reporter = heartbeat.HeartbeatReporter(

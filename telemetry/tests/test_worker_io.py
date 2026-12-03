@@ -93,6 +93,44 @@ def test_s3_wire_attempt_includes_neither_object_nor_bucket(monkeypatch):
         tracing.shutdown()
 
 
+def test_only_authorized_same_trace_callback_inherits_http_child():
+    import httpx
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracing = Tracing(provider, Scrubber(), allowed_names=frozenset({"step"}))
+    seen = []
+
+    def receive(request):
+        seen.append(request.headers.get("traceparent"))
+        return httpx.Response(204)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(receive)) as client,
+        tracing.span("step", {}) as step,
+    ):
+        trace_httpx_client(client)
+        path = "https://fixture/api/v1/pipeline/steps/private/input?secret=private"
+        headers = {"Authorization": "Bearer fixture", "traceparent": step.traceparent}
+        client.get(path, headers=headers)
+        client.get(path)
+        client.get("https://other/signed-private?x=private")
+        other = "00-" + "ab" * 16 + "-" + "cd" * 8 + "-01"
+        client.get(path, headers={**headers, "traceparent": other})
+    child = exporter.get_finished_spans()[0]
+    flags = int(child.context.trace_flags)
+    assert seen == [
+        f"00-{step.trace_id}-{child.context.span_id:016x}-{flags:02x}",
+        None,
+        None,
+        other,
+    ]
+    assert child.parent.span_id == int(step.span_id, 16)
+    assert not any("private" in span.to_json() for span in exporter.get_finished_spans())
+    assert tracing.shutdown()
+
+
 def test_worker_operations_belong_to_the_invocation_that_started_them():
     exporter = InMemorySpanExporter()
     provider = TracerProvider(shutdown_on_exit=False)
@@ -140,17 +178,21 @@ def test_worker_operations_belong_to_the_invocation_that_started_them():
         assert all(s.parent.span_id == step.context.span_id for s in spans.values())
         http = spans["http.request"]
         assert http.attributes == {
+            "vmp.schema_version": "1",
             "http.request.method": "GET",
             "url.path": "/api/v1/pipeline/steps/{step_uid}/status",
             "http.response.status_code": 503,
         }
         assert http.status.status_code == StatusCode.ERROR
         assert spans["exec git"].attributes == {
-            "process.command_args": ("git", "diff"),
+            "vmp.schema_version": "1",
+            "process.executable.name": "git",
+            "vmp.command_verb": "diff",
             "process.exit.code": 0,
         }
         assert spans["exec lxc"].attributes == {
-            "process.command_args": ("lxc",),
+            "vmp.schema_version": "1",
+            "process.executable.name": "lxc",
             "process.exit.code": 17,
         }
         assert spans["exec lxc"].status.status_code == StatusCode.ERROR

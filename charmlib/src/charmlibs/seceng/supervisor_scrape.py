@@ -23,7 +23,7 @@ from .systemd import SystemDError, SystemDService
 _OUTCOMES = ('success', 'upstream_error', 'transport_error', 'refused')
 
 
-def _count(value: object) -> bool:
+def _count(value: object) -> typing.TypeGuard[int]:
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
@@ -55,6 +55,18 @@ def _relay_snapshot(path: str) -> tuple[dict[str, int], int | None]:
     ):
         raise ValueError('invalid sample')
     return calls, unclaimed
+
+
+def _relay_exports(path: str) -> dict[str, typing.Any]:
+    try:
+        result = _request(path, b'{"op":"export_diagnostics"}\n')
+        if set(result) == {'ok', 'otlp', 'heartbeat', 'log_fields_dropped'}:
+            return result
+    except (OSError, ValueError, RecursionError):
+        pass
+    # Units can upgrade the charm and worker release independently.
+    legacy = _request(path, b'{"op":"export_counts"}\n')
+    return legacy if set(legacy) == {'ok', 'otlp'} else {}
 
 
 def render(namespace: str, worker: str, service: SystemDService, relay: str | None) -> bytes:
@@ -89,21 +101,21 @@ def render(namespace: str, worker: str, service: SystemDService, relay: str | No
             if unclaimed is not None:
                 metric('relay_unclaimed_spools', 'gauge', [(label, unclaimed)])
             try:
-                result = _request(relay, b'{"op":"export_counts"}\n')
+                result = _relay_exports(relay)
             except (OSError, ValueError, RecursionError):
-                pass  # Older relays only expose the supervision counters above.
+                pass
             else:
-                pair = result.get('otlp')
-                if (
-                    set(result) == {'ok', 'otlp'}
-                    and isinstance(pair, list)
-                    and len(pair) == 2
-                    and all(map(_count, pair))
-                ):
-                    for outcome, value in zip(('sent', 'dropped'), pair, strict=True):
-                        metric(
-                            f'telemetry_export_{outcome}_total', 'counter', [(f'{label},exporter="relay_otlp"', value)]
-                        )
+                for index, outcome in enumerate(('sent', 'dropped')):
+                    rows = []
+                    for exporter in ('otlp', 'heartbeat'):
+                        pair = result.get(exporter)
+                        if isinstance(pair, list) and len(pair) == 2 and all(map(_count, pair)):
+                            rows.append((f'{label},exporter="relay_{exporter}"', pair[index]))
+                    if rows:
+                        metric(f'telemetry_export_{outcome}_total', 'counter', rows)
+                dropped = result.get('log_fields_dropped')
+                if _count(dropped):
+                    metric('log_fields_dropped_total', 'counter', [(f'{label},component="seceng-relay"', dropped)])
     return ('\n'.join(samples) + '\n').encode('ascii')
 
 

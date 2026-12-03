@@ -368,8 +368,8 @@ class _LocalProvider[
 
         try:
             data = self.requirer_data_type.load_from_relation(event.relation, remote_unit)
-        except pydantic.ValidationError as e:
-            logging.warning(f"Local service relation requirer '{remote_unit.name}' provided invalid data: {e}.")
+        except pydantic.ValidationError:
+            logging.warning("Local service requirer provided invalid relation data")
             return
 
         if data.is_local:
@@ -424,8 +424,8 @@ class _LocalProvider[
         )
         try:
             relation.save(data, self.charm.unit)
-        except ops.ModelError as e:
-            logging.exception(f"Failed to update relation {relation.name}/{relation.id} data: {e}.")
+        except ops.ModelError:
+            logging.error("Failed to update local service relation data")
 
     def clear_pending_requirers(self) -> None:
         """Mark all work for requirers done."""
@@ -556,29 +556,26 @@ class _LocalRequirer[
         if not remote_unit:
             return
         if not event.relation.data[remote_unit]:
-            logging.debug(f"Local service relation provider '{remote_unit.name}' is not providing any data yet.")
+            logging.debug("Local service provider has no relation data yet")
             return
 
         try:
             data = type(self).provider_data_type.load_from_relation(event.relation, remote_unit)
-        except (pydantic.ValidationError, ValueError) as e:
-            logging.warning(f"Local service relation provider '{remote_unit.name}' provided invalid data: {e}.")
+        except (pydantic.ValidationError, ValueError):
+            logging.warning("Local service provider supplied invalid relation data")
             return
 
         if not data.is_local:
             return
 
         if self.provider_unit is None:
-            logging.info(f"Local service requirer connected to new provider unit '{remote_unit.name}'.")
+            logging.info("Connected to local service provider")
             self.on.connected.emit(
                 relation=event.relation,
                 unit=remote_unit,
             )
         elif self.provider_unit != remote_unit.name:
-            logging.error(
-                f"Local service requirer already connected to provider unit '{self.provider_unit}'"
-                f" cannot also connect to '{remote_unit.name}'."
-            )
+            logging.error("Cannot connect to a second local service provider")
             return
 
         previously_ready = self.ready
@@ -590,7 +587,7 @@ class _LocalRequirer[
             data=data,
         )
         if self.ready and not previously_ready:
-            logging.info(f"Local service provider '{remote_unit.name}' ready.")
+            logging.info("Local service provider ready")
             self.on.ready.emit(
                 relation=event.relation,
                 unit=remote_unit,
@@ -604,7 +601,7 @@ class _LocalRequirer[
         if self.provider_unit is None or remote_unit.name != self.provider_unit:
             return
 
-        logging.info(f"Local service requirer disconnected from provider unit '{remote_unit.name}'.")
+        logging.info("Disconnected from local service provider")
         # old_provider_unit = self.provider_unit
         # old_data = self.provider_data
         self.provider_unit = None

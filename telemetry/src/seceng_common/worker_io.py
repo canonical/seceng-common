@@ -7,15 +7,19 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
+from seceng_common.schema import SCHEMA_VERSION
+from seceng_common.step_debug import carry_step_debug, log_step_debug
+from seceng_common.trace_context import current_traceparent, valid_traceparent
+
 if TYPE_CHECKING:
-    from opentelemetry.trace import Tracer
+    from opentelemetry.trace import Span, Tracer
 
     from seceng_common.scrubber import Scrubber
 
@@ -101,7 +105,8 @@ def _discard(_value: int) -> None:
 
 
 def carry_worker_io[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
-    """Carry only the active span and its exporter into an owned worker thread."""
+    """Carry only this step's span, exporter and scoped diagnostics into its worker thread."""
+    fn = carry_step_debug(fn)
     tracer = _active.get()
     if tracer is None:
         return fn
@@ -159,6 +164,53 @@ def recovery_spans(
 
 
 @contextmanager
+def _current_span(
+    tracer: Tracer, name: str, fields: dict[str, Any], *, client: bool = False
+) -> Iterator[Span | None]:
+    from opentelemetry.trace import SpanKind, StatusCode
+
+    stack = ExitStack()
+    try:
+        span = stack.enter_context(
+            tracer.start_as_current_span(
+                name,
+                attributes={**fields, "vmp.schema_version": SCHEMA_VERSION},
+                kind=SpanKind.CLIENT if client else SpanKind.INTERNAL,
+                record_exception=False,
+                set_status_on_exception=False,
+            )
+        )
+    except Exception:
+        yield None
+        return
+    try:
+        yield span
+    except BaseException:
+        with suppress(Exception):
+            span.set_status(StatusCode.ERROR)
+        raise
+    finally:
+        with suppress(Exception):
+            stack.close()
+
+
+@contextmanager
+def fixed_operation(name: str, *, allowed_names: frozenset[str]) -> Iterator[None]:
+    """Mirror a worker's reviewed transcript operation without accepting any of its content."""
+    tracer = _active.get()
+    if tracer is None or name not in allowed_names:
+        yield
+        return
+    from opentelemetry.trace import StatusCode
+
+    with _current_span(tracer, name, {}) as span:
+        yield
+        if span is not None:
+            with suppress(Exception):
+                span.set_status(StatusCode.OK)
+
+
+@contextmanager
 def _span(
     tracer: Tracer,
     name: str,
@@ -167,38 +219,32 @@ def _span(
     http: bool,
     success_codes: tuple[int, ...] = (0,),
 ) -> Iterator[Callable[[int], None]]:
-    from opentelemetry.trace import SpanKind, StatusCode
+    from opentelemetry.trace import StatusCode
 
-    try:
-        span = tracer.start_span(
-            name,
-            attributes=fields,
-            kind=SpanKind.CLIENT if http else SpanKind.INTERNAL,
-            record_exception=False,
-            set_status_on_exception=False,
-        )
-    except Exception:
-        yield _discard
-        return
+    with _current_span(tracer, name, fields, client=http) as span:
+        failed: bool | None = None
 
-    def complete(value: int) -> None:
-        if type(value) is not int or not (-(2**31) <= value < 2**31):
-            return
-        with suppress(Exception):
-            span.set_attribute("http.response.status_code" if http else "process.exit.code", value)
-            failed = value >= 400 if http else value not in success_codes
-            if failed:
-                span.set_status(StatusCode.ERROR)
+        def complete(value: int) -> None:
+            nonlocal failed
+            if span is None or type(value) is not int or not (-(2**31) <= value < 2**31):
+                return
+            with suppress(Exception):
+                key = "http.response.status_code" if http else "process.exit.code"
+                span.set_attribute(key, value)
+                failed = value >= 400 if http else value not in success_codes
+                if failed:
+                    span.set_status(StatusCode.ERROR)
 
-    try:
-        yield complete
-    except BaseException:
-        with suppress(Exception):
-            span.set_status(StatusCode.ERROR)
-        raise
-    finally:
-        with suppress(Exception):
-            span.end()
+        try:
+            yield complete
+            if span is not None and failed is False:
+                with suppress(Exception):
+                    span.set_status(StatusCode.OK)
+        finally:
+            log_step_debug(
+                logging.getLogger(__name__),
+                "Worker HTTP request finished" if http else "Worker command finished",
+            )
 
 
 @contextmanager
@@ -235,13 +281,13 @@ def command_span(
     if binary not in _VERBS:
         yield _discard
         return
-    args = [binary]
+    fields = {"process.executable.name": binary}
     if len(argv) > 1 and isinstance(argv[1], str) and argv[1] in _VERBS[binary]:
-        args.append(argv[1])
+        fields["vmp.command_verb"] = argv[1]
     with _span(
         tracing,
         f"exec {binary}",
-        {"process.command_args": args},
+        fields,
         http=False,
         success_codes=success_codes,
     ) as complete:
@@ -275,7 +321,18 @@ def trace_httpx_client[T](client: T) -> T:
 
     @wraps(send)
     def traced(request: httpx.Request) -> httpx.Response:
-        with http_span(request.method, request.url.path) as received:
+        with http_span(request.method, str(request.url)) as received:
+            # Only refine an already authorized same-trace VMP callback header. Object stores,
+            # provider redirects and other origins receive no new correlation capability.
+            supplied = valid_traceparent(request.headers.get("traceparent"))
+            if (
+                supplied
+                and "authorization" in request.headers
+                and _STEP_PATH.fullmatch(request.url.path)
+            ):
+                active = current_traceparent()
+                if active is not None and active[3:35] == supplied[3:35]:
+                    request.headers["traceparent"] = active
             response = send(request)
             received(response.status_code)
             return response

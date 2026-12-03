@@ -16,7 +16,7 @@ from opentelemetry.trace import StatusCode
 from seceng_common.scrubber import Scrubber
 from seceng_common.tracing import LocalSpanExporter, Tracing, local_tracing
 from seceng_common.transcript.writer import TranscriptWriter
-from seceng_common.worker_io import worker_io_tracing
+from seceng_common.worker_io import command_span, fixed_operation, worker_io_tracing
 
 
 def test_step_trace_links_anchor_and_children_without_recording_exception_content():
@@ -199,6 +199,49 @@ def test_real_otlp_batch_omits_environment_headers_and_private_content(monkeypat
         assert "Authorization" not in headers[0]
     finally:
         tracing.shutdown()
+
+
+def test_supplied_worker_tracer_keeps_fixed_operations_and_their_children_content_free(
+    otlp_receiver,
+):
+    endpoint, bodies, _ = otlp_receiver
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(LocalSpanExporter(endpoint)))
+    try:
+        with worker_io_tracing(provider.get_tracer("seceng-telemetry")):
+            names = frozenset({"assessment"})
+            with (
+                fixed_operation("assessment", allowed_names=names),
+                command_span(["/private/bin/git", "diff", "private-arg"]) as done,
+            ):
+                done(0)
+            with pytest.raises(ValueError), fixed_operation("assessment", allowed_names=names):
+                raise ValueError("private-exception")
+            with fixed_operation("private-name", allowed_names=names):
+                pass
+    finally:
+        provider.shutdown()
+    spans = [
+        span
+        for body in bodies
+        for resource in ExportTraceServiceRequest.FromString(body).resource_spans
+        for scope in resource.scope_spans
+        for span in scope.spans
+    ]
+    child, success, failure = spans
+    assert failure.name == success.name == "assessment" and child.name == "exec git"
+    assert child.parent_span_id == success.span_id and child.trace_id == success.trace_id
+    assert [s.status.code for s in spans] == [
+        Status.STATUS_CODE_OK,
+        Status.STATUS_CODE_OK,
+        Status.STATUS_CODE_ERROR,
+    ]
+    assert all(not s.events and not s.status.message for s in spans)
+    assert all(
+        {a.key: a.value.string_value for a in s.attributes}["vmp.schema_version"] == "1"
+        for s in spans
+    )
+    assert not any(b"private" in body or b"process.command_args" in body for body in bodies)
 
 
 @pytest.mark.parametrize("supplied_tracer", [False, True], ids=["standalone", "worker-tracer"])

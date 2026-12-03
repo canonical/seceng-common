@@ -10,6 +10,7 @@ from typing import Any
 from temporalio import activity
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
 
+from seceng_common.step_debug import step_debug_scope
 from seceng_common.tracing import Tracing
 
 
@@ -73,9 +74,15 @@ class _StepTracingInbound(ActivityInboundInterceptor):
         if envelope is None:
             return await self.next.execute_activity(input)
 
-        with self._tracing.span(
-            "activity.step", {"vmp.step_uid": step_uid}, new_trace=True, anchor_traceparent=anchor
-        ) as span:
+        with (
+            step_debug_scope(),
+            self._tracing.span(
+                "activity.step",
+                {"vmp.step_uid": step_uid},
+                new_trace=True,
+                anchor_traceparent=anchor,
+            ) as span,
+        ):
             if span is None:
                 return await self.next.execute_activity(input)
             try:

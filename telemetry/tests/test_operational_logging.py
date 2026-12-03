@@ -95,6 +95,25 @@ def test_invalid_large_numbers_and_unicode_cannot_break_formatting():
     assert formatter.dropped_fields == 1
 
 
+def test_fixed_log_uses_only_valid_active_span_ids():
+    from opentelemetry.sdk.trace import TracerProvider
+
+    provider = TracerProvider(shutdown_on_exit=False)
+    record = logging.LogRecord("worker", logging.INFO, "", 0, "safe", (), None)
+    record.__dict__.update({"otel.trace_id": "private-data", "span_id": "0" * 16})
+    formatter = OperationalFormatter(Scrubber(), {"safe"}, {"worker"})
+    try:
+        with provider.get_tracer("fixture").start_as_current_span("step") as span:
+            row = json.loads(formatter.format(record))
+            assert row["otel.trace_id"] == f"{span.get_span_context().trace_id:032x}"
+            assert row["span_id"] == f"{span.get_span_context().span_id:016x}"
+        outside = json.loads(formatter.format(record))
+        assert "otel.trace_id" not in outside and "span_id" not in outside
+        assert formatter.dropped_fields == 2
+    finally:
+        provider.shutdown()
+
+
 def test_rate_limit_summarizes_idle_logger_and_keeps_unknown_names_bounded():
     stream = io.StringIO()
     formatter = OperationalFormatter(Scrubber(), {"safe"}, {"worker"})
