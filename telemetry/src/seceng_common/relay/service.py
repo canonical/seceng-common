@@ -259,6 +259,7 @@ def main() -> int:
             "relay heartbeat unavailable",
         },
         logger_names={__name__, "seceng_common.relay.http"},
+        component="seceng-relay",
         lines_per_second=10,
     )
     stop = threading.Event()

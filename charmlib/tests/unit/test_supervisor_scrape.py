@@ -55,3 +55,16 @@ def test_request_cannot_select_a_unit_or_path(monkeypatch: pytest.MonkeyPatch) -
         response = io.BytesIO()
         scrape.respond(io.BytesIO(request), response, 'fleet', 'worker', 'actual-unit', None)
         assert response.getvalue().startswith(b'HTTP/1.1 404') and b'secret' not in response.getvalue()
+
+
+def test_relay_diagnostics_emit_each_family_once_without_worker_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(SystemDService, 'restart_count', lambda _: 2)
+    monkeypatch.setattr(scrape, '_relay_snapshot', lambda _: (dict.fromkeys(scrape._OUTCOMES, 0), None))
+    result = {'ok': True, 'otlp': [3, 1], 'heartbeat': [7, 2], 'log_fields_dropped': 4}
+    monkeypatch.setattr(scrape, '_request', lambda path, msg: result)
+    data = scrape.render('vmp', 'worker', SystemDService('fixture'), '/fixture').decode()
+    assert data.count('# TYPE vmp_telemetry_export_sent_total counter') == 1
+    assert 'vmp_telemetry_export_sent_total{worker="worker",exporter="relay_heartbeat"} 7\n' in data
+    assert 'vmp_telemetry_export_dropped_total{worker="worker",exporter="relay_otlp"} 1\n' in data
+    assert 'vmp_log_fields_dropped_total{worker="worker",component="seceng-relay"} 4\n' in data
+    assert all(f'worker_{metric}' not in data for metric in ('info', 'preflight_ok', 'last_poll', 'dependency_ready'))

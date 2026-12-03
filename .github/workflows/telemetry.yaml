@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - "telemetry/**"
+      - "charmlib/**"
       - ".github/workflows/telemetry.yaml"
   push:
     branches: [main]
     paths:
       - "telemetry/**"
+      - "charmlib/**"
       - ".github/workflows/telemetry.yaml"
 
 jobs:
@@ -28,6 +30,7 @@ jobs:
       - run: uv sync --frozen
       - run: uv run --frozen ruff check .
       - run: uv run --frozen ruff check --select G .
+      - run: uv run --frozen ruff check --select G ../charmlib/src/charmlibs/seceng
       - run: uv run --frozen ruff format --check .
       - run: uv run --frozen mypy src
       - run: uv run --frozen pytest

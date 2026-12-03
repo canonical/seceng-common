@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from seceng_common.schema import SCHEMA_VERSION
-from seceng_common.trace_context import valid_traceparent
+from seceng_common.trace_context import current_traceparent, valid_traceparent
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
@@ -19,17 +19,7 @@ if TYPE_CHECKING:
     from seceng_common.scrubber import Scrubber
 
 
-def model_call_parent() -> str | None:
-    """Capture only the current span context before passing an observation to a thread."""
-    try:
-        from opentelemetry import trace
-
-        parent = trace.get_current_span().get_span_context()
-        if parent.is_valid:
-            return f"00-{parent.trace_id:032x}-{parent.span_id:016x}-{int(parent.trace_flags):02x}"
-    except Exception:
-        pass
-    return None
+model_call_parent = current_traceparent
 
 
 def model_response_failed(response: dict[str, Any] | None) -> bool:

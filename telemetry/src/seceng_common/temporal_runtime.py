@@ -33,7 +33,8 @@ def attach_export_counters(runtime: Runtime) -> None:
             for state in ("sent", "dropped")
         )
         exports.attach(
-            lambda exporter, lost, n: (dropped if lost else sent).add(n, {"exporter": exporter})
+            lambda exporter, lost, n: (dropped if lost else sent).add(n, {"exporter": exporter}),
+            owner=runtime,
         )
     except Exception:
         logger.warning("Export counters could not attach to Temporal metrics")

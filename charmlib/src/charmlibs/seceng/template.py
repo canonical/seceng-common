@@ -87,10 +87,10 @@ class DpkgReconfigureAction(Action):
     def execute(self) -> None:
         # FIXME: euid check is for tests. Tests should however provide mock commands, instead.
         if os.geteuid() == 0:
-            logging.info(f"About to reconfigure package '{self.package}'.")
+            logging.info("Reconfiguring package")
             subprocess.check_call(['dpkg-reconfigure', '-fnoninteractive', self.package])
         else:
-            logging.warning(f"Skipping reconfigure of package '{self.package}' because we're not running as root.")
+            logging.warning("Skipping package reconfiguration without root privileges")
 
 
 class SystemctlDaemonReloadAction(Action):
@@ -246,19 +246,16 @@ class TemplateEngine(ops.Object):
                 continue
             if option_type.type == 'secret':
                 if not isinstance(cfg_value, str):
-                    logging.warning(
-                        f"Unexpected type for charm configuration item '{name}'"
-                        f" of type 'secret': {type(cfg_value).__name__}."
-                    )
+                    logging.warning("Invalid type for secret configuration option")
                     continue
                 try:
                     secret_object = self.model.get_secret(id=cfg_value)
                     secret_content = secret_object.get_content(refresh=True)
-                except ops.ModelError as error:
+                except ops.ModelError:
                     # ops narrows to SecretNotFoundError only when Juju's
                     # stderr says "not found", so a secret that exists but was
                     # never granted arrives as the base ModelError.
-                    logging.warning(f"'{name}' secret cannot be read: {error}")
+                    logging.warning("Configured secret cannot be read", extra={"config_option": name})
                     continue
                 setattr(context['secret'], name, secret_content)
                 if dirty_secrets and cfg_value in dirty_secrets:
@@ -313,7 +310,7 @@ class TemplateEngine(ops.Object):
             try:
                 template_config = TemplateConfig.model_validate(yaml.safe_load(file))  # type: ignore[no-untyped-call]
             except pydantic.ValidationError:
-                logging.error(f"Failed to load templates configuration file '{filepath}.'")
+                logging.error("Invalid templates configuration")
                 raise
 
         for debconf_entry in template_config.debconf:
@@ -333,12 +330,9 @@ class TemplateEngine(ops.Object):
 
         try:
             value, accesses = self._evaluate_template(entry.template, context=context)
-        except TemplateError as e:
+        except TemplateError:
             if entry.silentfail:
-                logging.debug(
-                    f"Ignoring debconf option '{entry.name}' for package '{entry.package}'"
-                    f" due to missing referenced object: {e.__cause__}."
-                )
+                logging.debug("Skipping debconf option with missing template input")
                 return []
             else:
                 raise
@@ -350,7 +344,7 @@ class TemplateEngine(ops.Object):
                 encoding=sys.stdin.encoding,
             )
         except subprocess.CalledProcessError as e:
-            raise ValueError(f"failed to escape debconf value '{value}': exit code {e.returncode}")
+            raise ValueError(f"failed to escape debconf value: exit code {e.returncode}") from None
 
         try:
             subprocess.run(
@@ -363,7 +357,7 @@ class TemplateEngine(ops.Object):
         except subprocess.CalledProcessError as e:
             raise ValueError(f"failed to run debconf-set-selections: exit code {e.returncode}")
         else:
-            logging.info(f"Configured debconf option '{entry.name}' for package '{entry.package}'.")
+            logging.info("Configured debconf option")
 
         self.state.info[f'debconf:{entry.name}'] = TemplateInfo(
             hash=template_hash,
@@ -395,11 +389,9 @@ class TemplateEngine(ops.Object):
 
             try:
                 content, accesses = self._evaluate_template(entry.template, context=context)
-            except TemplateError as e:
+            except TemplateError:
                 if entry.silentfail:
-                    logging.debug(
-                        f"Ignoring templated file '{entry.name}' due to missing referenced object: {e.__cause__}."
-                    )
+                    logging.debug("Skipping file with missing template input")
                     return []
                 else:
                     raise
@@ -414,7 +406,7 @@ class TemplateEngine(ops.Object):
         else:
             raise RuntimeError("BUG: entry should have been validated")
 
-        logging.info(f"Created templated file '{entry.name}'.")
+        logging.info("Created templated file")
 
         self.state.info[f'file:{entry.name}'] = TemplateInfo(
             hash=template_hash,

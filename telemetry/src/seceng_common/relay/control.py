@@ -111,11 +111,18 @@ class _Handler(socketserver.BaseRequestHandler):
     ) -> tuple[dict[str, Any], str | None]:
         if request == {"op": "metrics"}:
             return {"ok": True, **server.registry.metrics.snapshot()}, None
-        if request == {"op": "export_counts"}:
+        if request in ({"op": "export_counts"}, {"op": "export_diagnostics"}):
             from seceng_common.export_metrics import exports
+            from seceng_common.operational_logging import log_field_drops
 
-            totals = exports.snapshot().get("otlp")
-            return {"ok": True, "otlp": list(totals) if totals is not None else None}, None
+            totals = exports.snapshot()
+            counters: dict[str, Any] = {"ok": True, "otlp": totals.get("otlp")}
+            if request["op"] == "export_diagnostics":
+                counters.update(
+                    heartbeat=totals.get("heartbeat"),
+                    log_fields_dropped=log_field_drops.count("seceng-relay"),
+                )
+            return counters, None
         if request == {"op": "capabilities"}:
             return {"ok": True, "features": ["sink_rejections"]}, None
         if request.get("op") == "register" and set(request) - {"traceparent", "parent_span_id"} == {

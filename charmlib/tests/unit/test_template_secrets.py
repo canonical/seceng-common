@@ -125,9 +125,9 @@ def test_unreadable_secret_warning_names_the_option(
     caplog.set_level(logging.WARNING)
     context.run(context.on.config_changed(), _state(context, secret))
 
-    assert any("'source-credentials'" in record.message for record in caplog.records), (
-        'the warning must name the configuration option'
-    )
+    [warning] = [record for record in caplog.records if record.message == 'Configured secret cannot be read']
+    assert getattr(warning, 'config_option', None) == 'source-credentials'
+    assert warning.args == () and warning.exc_info is None
 
 
 def test_unreadable_secret_without_silentfail_still_raises_template_error(

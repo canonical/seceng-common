@@ -16,6 +16,7 @@ from typing import Any
 
 from seceng_common.schema import operational_attributes
 from seceng_common.scrubber import Scrubber
+from seceng_common.trace_context import current_traceparent
 
 _STANDARD = frozenset(logging.makeLogRecord({}).__dict__) | {"message", "asctime"}
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\Z")
@@ -27,6 +28,7 @@ _SUPPRESSED = "log lines suppressed"
 _WORKER_COMPONENTS = frozenset(
     {
         "worker",
+        "seceng-relay",
         "patch-orchestrator",
         "seceng-intake-agent",
         "patch-fetcher",
@@ -56,6 +58,10 @@ class _FieldDropCounter:
             raise ValueError("unknown operational logging component")
         self._add(component, 0)
         return partial(self._add, component)
+
+    def count(self, component: str) -> int | None:
+        with self._lock:
+            return self._totals.get(component)
 
     def _add(self, component: str, count: int) -> None:
         with self._lock:
@@ -126,6 +132,9 @@ class OperationalFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         extras = {key: value for key, value in record.__dict__.items() if key not in _STANDARD}
+        # Summaries cover several requests and may be flushed by the next request's thread.
+        if record.msg != _SUPPRESSED and (parent := current_traceparent()) is not None:
+            _, extras["otel.trace_id"], extras["span_id"], _ = parent.split("-")
         fields, dropped = operational_attributes(extras, self._scrubber)
         if record.exc_info and record.exc_info[0]:
             error_class = record.exc_info[0].__name__
@@ -164,6 +173,9 @@ class OperationalFormatter(logging.Formatter):
             **fields,
         }
         return json.dumps(result, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+    def accepts_debug(self, name: str, message: str) -> bool:
+        return name in self._logger_names and message in self._messages and message != _SUPPRESSED
 
 
 class RateLimitedHandler(logging.StreamHandler):
@@ -222,6 +234,14 @@ class RateLimitedHandler(logging.StreamHandler):
         except Exception:
             self.handleError(record)
 
+    def step_debug(self, name: str, message: str, fields: dict[str, Any]) -> None:
+        if isinstance(self.formatter, OperationalFormatter) and self.formatter.accepts_debug(
+            name, message
+        ):
+            record = logging.LogRecord(name, logging.DEBUG, "", 0, message, (), None)
+            record.__dict__.update(fields)
+            self.handle(record)
+
     def _summarize(self) -> None:
         while not self._stop_event.wait(0.25):
             self.acquire()
@@ -260,10 +280,10 @@ def install_operational_logging(
     configured separately by the application; installing a root handler cannot
     make those exports safe by itself.
     """
-    logger_names = logger_names | {STEP_DEBUG_LOGGER}
+    logger_names = logger_names | {STEP_DEBUG_LOGGER, "seceng_common.worker_io"}
     formatter = OperationalFormatter(
         scrubber,
-        messages | {STEP_DEBUG_MESSAGE},
+        messages | {STEP_DEBUG_MESSAGE, "Worker HTTP request finished", "Worker command finished"},
         logger_names,
         dropped_fields_sink=log_field_drops.bind(component)
         if dropped_fields_sink is None

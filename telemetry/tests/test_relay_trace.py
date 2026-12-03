@@ -87,6 +87,7 @@ def test_control_traceparent_produces_remote_child_for_real_relay_call(tmp_path)
     outgoing = spans["http.request"]
     assert outgoing.parent.span_id == child.context.span_id
     assert outgoing.attributes == {
+        "vmp.schema_version": "1",
         "http.request.method": "POST",
         "url.path": "/api/v1/chat/completions",
         "http.response.status_code": 200,

@@ -8,6 +8,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from seceng_common.worker_io import trace_s3_client
+
 
 def upload_step_transcript(
     path: Path, prefix: str, register: Callable[[dict[str, Any]], Mapping[str, Any]]
@@ -42,6 +44,7 @@ def upload_step_transcript(
             ),
         )
         try:
+            trace_s3_client(client)
             client.put_object(
                 Bucket=os.environ.get("STORAGE_BUCKET", "vmp-pipeline-artifacts"),
                 Key=key,

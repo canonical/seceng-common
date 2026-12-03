@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from typing import Any
 
@@ -90,6 +91,16 @@ def operational_attributes(
     for key, value in fields.items():
         if key == "vmp.schema_version":
             continue
+        if key in {"otel.trace_id", "span_id"}:
+            length = 32 if key == "otel.trace_id" else 16
+            if (
+                not isinstance(value, str)
+                or len(value) != length
+                or not re.fullmatch("[0-9a-f]+", value)
+                or int(value, 16) == 0
+            ):
+                dropped += 1
+                continue
         if key not in IDENTIFIERS and key not in _OPERATIONAL_FIELDS:
             dropped += 1
             continue

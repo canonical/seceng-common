@@ -19,6 +19,7 @@ from temporalio.exceptions import CancelledError
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
 
 from seceng_common.health import STEP_OUTCOMES
+from seceng_common.step_debug import step_debug_scope
 
 
 def _returned_outcome(result: Any) -> str | None:
@@ -143,7 +144,8 @@ class _TrackedActivity(ActivityInboundInterceptor):
         outcome = None
         is_step = self._tracker._is_step()
         try:
-            result = await self.next.execute_activity(input)
+            with step_debug_scope():
+                result = await self.next.execute_activity(input)
             if is_step:
                 # Inspecting a custom mapping must never change the activity result.
                 with suppress(Exception):
