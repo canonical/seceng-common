@@ -168,3 +168,29 @@ def test_install_replaces_existing_root_handler_and_does_not_leak_stream_errors(
         for old in saved:
             root.addHandler(old)
         root.setLevel(level)
+
+
+def test_temporal_adapters_keep_registered_messages_fixed():
+    import io
+    import json
+
+    from temporalio import activity, workflow
+
+    from seceng_common.operational_logging import install_operational_logging
+    from seceng_common.scrubber import Scrubber
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    stream = io.StringIO()
+    handler = install_operational_logging(
+        Scrubber(), messages={"Gate opened"}, logger_names=set(), stream=stream, lines_per_second=10
+    )
+    try:
+        assert workflow.logger.workflow_info_on_message is False
+        assert activity.logger.activity_info_on_message is False
+        logging.getLogger("temporalio.workflow").info("Gate opened")
+        assert json.loads(stream.getvalue())["logger"] == "temporalio.workflow"
+    finally:
+        handler.close()
+        root.handlers = saved[0]
+        root.setLevel(saved[1])

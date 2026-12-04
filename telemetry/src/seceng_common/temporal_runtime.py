@@ -18,6 +18,39 @@ from seceng_common.operational_logging import log_field_drops
 
 logger = logging.getLogger(__name__)
 
+CORE_LOGGER = "temporalio.core"
+#: Fixed messages for Core's forwarded records, whose text names workflows,
+#: activities and their errors. The first matching marker wins.
+CORE_MESSAGES = (
+    ("nondetermin", "Temporal Core: nondeterminism detected"),
+    ("failing workflow task", "Temporal Core: workflow task failed"),
+    ("activity", "Temporal Core: activity task problem"),
+    ("poll", "Temporal Core: task queue poll problem"),
+)
+CORE_DEFAULT_MESSAGE = "Temporal Core warning"
+
+
+class CoreLogFilter(logging.Filter):
+    """Replace Core's free text with a fixed message chosen by a coarse marker."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage().casefold()
+        except Exception:
+            text = ""
+        record.msg = next(
+            (fixed for marker, fixed in CORE_MESSAGES if marker in text), CORE_DEFAULT_MESSAGE
+        )
+        record.args = ()
+        return True
+
+
+def install_core_log_filter() -> None:
+    """Make Core's forwarded warnings readable under the operational handler. Idempotent."""
+    core = logging.getLogger(CORE_LOGGER)
+    if not any(isinstance(f, CoreLogFilter) for f in core.filters):
+        core.addFilter(CoreLogFilter())
+
 
 def attach_export_counters(runtime: Runtime) -> None:
     try:
@@ -63,8 +96,9 @@ def create_temporal_runtime(prometheus_port: str | int | None = None) -> Runtime
             logger.warning("Invalid Temporal metrics port")
             port = 0
 
+    install_core_log_filter()
     forwarding = LogForwardingConfig(
-        logger=logging.getLogger("temporalio.core"),
+        logger=logging.getLogger(CORE_LOGGER),
         append_target_to_name=False,
         prepend_target_on_message=False,
         append_log_fields_to_message=False,

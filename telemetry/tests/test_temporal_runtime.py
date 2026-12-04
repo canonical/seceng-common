@@ -151,3 +151,50 @@ def test_native_listener_counts_early_and_concurrent_fields_without_content(monk
         assert "private-key" not in handler.stream.getvalue()
     finally:
         handler.close()
+
+
+def test_core_records_keep_a_fixed_readable_message():
+    import io
+    import json
+    import logging
+
+    from seceng_common.operational_logging import install_operational_logging
+    from seceng_common.scrubber import Scrubber
+    from seceng_common.temporal_runtime import (
+        CORE_DEFAULT_MESSAGE,
+        CORE_MESSAGES,
+        install_core_log_filter,
+    )
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    stream = io.StringIO()
+    handler = install_operational_logging(
+        Scrubber(), messages=set(), logger_names=set(), stream=stream, lines_per_second=10
+    )
+    try:
+        install_core_log_filter()
+        install_core_log_filter()
+        core = logging.getLogger("temporalio.core")
+        assert sum(type(f).__name__ == "CoreLogFilter" for f in core.filters) == 1
+        core.warning("Failing workflow task run_id=%s private-workflow", "x")
+        core.warning("Nondeterminism error in private-workflow")
+        core.warning("something else private")
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert [(r["logger"], r["message"]) for r in records] == [
+            ("temporalio.core", "Temporal Core: workflow task failed"),
+            ("temporalio.core", "Temporal Core: nondeterminism detected"),
+            ("temporalio.core", CORE_DEFAULT_MESSAGE),
+        ]
+        assert "private" not in stream.getvalue()
+        assert {m for _, m in CORE_MESSAGES} | {CORE_DEFAULT_MESSAGE} <= {
+            "Temporal Core: nondeterminism detected",
+            "Temporal Core: workflow task failed",
+            "Temporal Core: activity task problem",
+            "Temporal Core: task queue poll problem",
+            "Temporal Core warning",
+        }
+    finally:
+        handler.close()
+        root.handlers = saved[0]
+        root.setLevel(saved[1])
