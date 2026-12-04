@@ -1,3 +1,15 @@
+seceng-common (1.6.0) noble; urgency=medium
+
+  [ Nishit Majithia ]
+  * charmlib: forward worker scrapes, dashboards and alert rules over cos_agent,
+    derive unit status from the worker health file, count supervised restarts
+    and cap the journal (SE175)
+  * telemetry: add the seceng-telemetry package with the shared transcript
+    writer and reader, recording relay, scrubber, operational logging, tracing,
+    heartbeat and dependency checks (SE175)
+
+ -- Nishit Majithia <nishit.majithia@canonical.com>  Fri, 04 Dec 2026 15:00:00 +0000
+
 seceng-common (1.5.1) noble; urgency=medium
 
   [ Federico Quattrin]
