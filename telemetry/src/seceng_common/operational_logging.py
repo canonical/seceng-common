@@ -24,6 +24,36 @@ STEP_DEBUG_LOGGER = "seceng.step_debug"
 STEP_DEBUG_MESSAGE = "step activity queue wait"
 _SUPPRESSED = "log lines suppressed"
 
+SHARED_MESSAGES = frozenset(
+    {
+        "Export counters could not attach to Temporal metrics",
+        "Invalid Temporal metrics port",
+        "Log field counter could not attach to Temporal metrics",
+        "Temporal metrics could not start",
+        "model relay: handler raised; closing the connection",
+        "model relay: over the connection limit; answering 503",
+        "model relay: recording lifecycle failed",
+        "model relay: recording lifecycle unavailable",
+        "model relay: recording observer failed",
+        "model relay: recording observer unavailable",
+        "model relay: request refused",
+        "model relay: request refused (400)",
+        "model relay: request refused (411)",
+        "model relay: request refused (413)",
+        "model relay: response cut mid-stream",
+        "model relay: upstream timed out (504)",
+        "model relay: upstream unreachable (502)",
+        "relay heartbeat unavailable",
+        "relay service failed",
+        "relay service started",
+        "relay service stopped",
+        "relay spool sweep failed",
+        "relay tracing unavailable",
+        "step recovery tracing unavailable",
+    }
+)
+"""Fixed messages logged by this library, registered by every installed handler."""
+
 
 _WORKER_COMPONENTS = frozenset(
     {
@@ -280,10 +310,12 @@ def install_operational_logging(
     configured separately by the application; installing a root handler cannot
     make those exports safe by itself.
     """
-    logger_names = logger_names | {STEP_DEBUG_LOGGER, "seceng_common.worker_io"}
+    logger_names = logger_names | {STEP_DEBUG_LOGGER} | package_logger_names("seceng_common")
     formatter = OperationalFormatter(
         scrubber,
-        messages | {STEP_DEBUG_MESSAGE, "Worker HTTP request finished", "Worker command finished"},
+        messages
+        | SHARED_MESSAGES
+        | {STEP_DEBUG_MESSAGE, "Worker HTTP request finished", "Worker command finished"},
         logger_names,
         dropped_fields_sink=log_field_drops.bind(component)
         if dropped_fields_sink is None

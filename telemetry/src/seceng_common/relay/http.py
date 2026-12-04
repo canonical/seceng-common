@@ -221,8 +221,8 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             if self.metrics is not None:
                 self.metrics.record("refused")
             logger.warning(
-                "model relay: over %d concurrent connections; answering 503",
-                _MAX_CONNECTIONS,
+                "model relay: over the connection limit; answering 503",
+                extra={"count": _MAX_CONNECTIONS},
             )
             with suppress(OSError):
                 request.sendall(_SHED_RESPONSE)
@@ -281,8 +281,8 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         # block, so the exception is always present.
         assert exception is not None
         logger.warning(
-            "model relay: handler raised %s; closing the connection",
-            exception.__class__.__name__,
+            "model relay: handler raised; closing the connection",
+            extra={"error.class": exception.__class__.__name__},
         )
 
 
@@ -445,10 +445,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
             # terminator instead would make the cut read as a clean end and
             # fail a paid review as schema-invalid.
             logger.warning(
-                "model relay: %s %s cut mid-stream: %s",
-                method,
-                target.split("?", 1)[0],
-                exc.__class__.__name__,
+                "model relay: response cut mid-stream",
+                extra={"error.class": exc.__class__.__name__},
             )
             self.close_connection = True
         except BaseException as exc:
@@ -575,14 +573,23 @@ class _RelayHandler(BaseHTTPRequestHandler):
         never a body, a header, or the key, all of which travel this path.
         """
 
+        # Method, path and detail stay out of the operational log; the status
+        # is a fixed message per class so the response can still be told apart.
+        code = int(status)
         logger.warning(
-            "model relay: %s %s answered %d (%s)",
-            method,
-            target.split("?", 1)[0],
-            int(status),
-            detail,
+            _REFUSALS.get(code, "model relay: request refused"),
+            extra={"error.class": detail} if code in (502, 504) else {},
         )
         self.send_error(int(status))
+
+
+_REFUSALS = {
+    400: "model relay: request refused (400)",
+    411: "model relay: request refused (411)",
+    413: "model relay: request refused (413)",
+    502: "model relay: upstream unreachable (502)",
+    504: "model relay: upstream timed out (504)",
+}
 
 
 @contextmanager
