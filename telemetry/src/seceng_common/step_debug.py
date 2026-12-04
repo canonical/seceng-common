@@ -87,6 +87,15 @@ def _canonical(value: object) -> TypeGuard[str]:
         return False
 
 
+def debug_activity_id(run_id: str, step_uid: str) -> str:
+    """The dispatched activity ID; it must survive a workflow reset unchanged.
+
+    It names only VMP-verified identities. The Temporal run ID changes when a
+    workflow is reset, and Temporal compares recorded activity IDs on replay.
+    """
+    return f"debug-{run_id}-{step_uid}"
+
+
 def record_debug_pickup(step_uid: str, response: Mapping[str, object]) -> None:
     """Report queue latency only when dispatch and VMP's live pickup agree."""
     if response.get("debug") is not True and _current.get() is None:
@@ -108,10 +117,9 @@ def record_debug_pickup(step_uid: str, response: Mapping[str, object]) -> None:
         response.get("step_uid") != step_uid
         or not _canonical(step_uid)
         or not _canonical(run_id)
-        or not _canonical(info.workflow_run_id)
         or not isinstance(stage, str)
         or _ACTIVITY.get(stage) != info.activity_type
-        or info.activity_id != f"debug-{info.workflow_run_id}-{run_id}-{step_uid}"
+        or info.activity_id != debug_activity_id(run_id, step_uid)
     ):
         return
     if step is not None:

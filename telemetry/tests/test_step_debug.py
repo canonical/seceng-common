@@ -33,7 +33,7 @@ def test_only_live_dispatch_emits_queue_latency_during_concurrent_pickups():
             env.info,
             workflow_run_id=execution,
             activity_type="build_activity",
-            activity_id=f"debug-{execution}-{run}-{step}" if dispatch else "1",
+            activity_id=f"debug-{run}-{step}" if dispatch else "1",
             started_time=env.info.current_attempt_scheduled_time + timedelta(seconds=3),
         )
         response = {
@@ -141,7 +141,7 @@ def test_later_fixed_calls_follow_only_the_authorized_activity_and_expire(monkey
             env.info,
             workflow_run_id=execution,
             activity_type="build_activity",
-            activity_id=f"debug-{execution}-{run}-{uid}",
+            activity_id=f"debug-{run}-{uid}",
         )
 
         async def activity_body():
