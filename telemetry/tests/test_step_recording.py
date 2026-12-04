@@ -73,3 +73,25 @@ def test_missing_spool_and_failed_registration_do_not_replace_business_failure()
         == usage["transcript_counters"]["records_dropped"]
         == 2
     )
+
+
+def test_open_sandboxes_and_unmerged_local_calls_leave_the_index_incomplete():
+    record = StepRecording(str(uuid.uuid4()), "patch_review", meta={}, secrets=[])
+    record.relay_opened("closed-box")
+    record.relay_closed("closed-box", CaptureResult(0, 0, 0, True, True))
+    record.relay_opened("still-open")
+    assert record.emit("llm_call", {"conversation": "c", "messages": [], "model": "m"})
+    record._journal._sink.close(5)  # the journal can no longer be merged
+    record._journal._closed = False
+    record._journal._sink._usable = False
+    seen = {}
+
+    def upload(path):
+        seen["path"] = path
+        return str(uuid.uuid4())
+
+    counters = record.finish("failure", upload, "CancelledError")["transcript_counters"]
+    # One unknown call in the open box, and the local call that never merged.
+    assert counters["llm_calls"] == 2
+    assert counters["calls_without_cost"] == 2
+    assert counters["records_dropped"] >= 2
