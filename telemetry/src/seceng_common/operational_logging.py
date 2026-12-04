@@ -301,3 +301,76 @@ def install_operational_logging(
     root.addHandler(handler)
     root.setLevel(level)
     return handler
+
+
+_LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "exception", "critical"})
+
+
+def package_logger_names(*packages: str) -> set[str]:
+    """Logger names of every module in installed packages, without importing them.
+
+    Modules log through ``logging.getLogger(__name__)``, so registering these
+    names keeps the logger field of first-party records.
+    """
+    import importlib.util
+    import os
+    from pathlib import Path
+
+    names: set[str] = set()
+    for package in packages:
+        spec = importlib.util.find_spec(package)
+        if spec is None:
+            raise ValueError("unknown package")
+        names.add(package)
+        for location in spec.submodule_search_locations or ():
+            base = Path(location)
+            for directory, subdirectories, files in os.walk(base):
+                subdirectories[:] = [d for d in subdirectories if d.isidentifier()]
+                relative = Path(directory).relative_to(base).parts
+                for file in files:
+                    if not file.endswith(".py") or not file[:-3].isidentifier():
+                        continue
+                    parts = (package, *relative, *([] if file == "__init__.py" else [file[:-3]]))
+                    names.add(".".join(parts))
+    return names
+
+
+def unregistered_log_calls(paths: Any, messages: Any) -> list[str]:
+    """Logging calls the operational formatter would blank, for repository tests.
+
+    A call is reported when its message is not a string literal, when it
+    passes format arguments, or when the literal is not registered. Only
+    calls on names containing ``log`` are inspected, which covers the
+    ``logger``, ``log`` and ``workflow.logger`` spellings used by workers.
+    """
+    import ast
+    from pathlib import Path
+
+    registered = frozenset(messages)
+    problems: list[str] = []
+    files: list[Path] = []
+    for path in [Path(p) for p in paths]:
+        files.extend(sorted(path.rglob("*.py")) if path.is_dir() else [path])
+    for file in files:
+        tree = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            level = node.func.attr
+            if level == "log":
+                arguments = node.args[1:]
+            elif level in _LOG_LEVELS:
+                arguments = node.args
+            else:
+                continue
+            if "log" not in ast.unparse(node.func.value).lower() or not arguments:
+                continue
+            message, rest = arguments[0], arguments[1:]
+            where = f"{file}:{node.lineno}"
+            if not (isinstance(message, ast.Constant) and isinstance(message.value, str)):
+                problems.append(f"{where}: message is not a string literal")
+            elif rest:
+                problems.append(f"{where}: message has format arguments")
+            elif message.value not in registered:
+                problems.append(f"{where}: message is not registered: {message.value!r}")
+    return problems
