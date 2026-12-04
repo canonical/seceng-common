@@ -310,11 +310,17 @@ def install_operational_logging(
     configured separately by the application; installing a root handler cannot
     make those exports safe by itself.
     """
-    logger_names = logger_names | {STEP_DEBUG_LOGGER} | package_logger_names("seceng_common")
+    logger_names = (
+        logger_names
+        | {STEP_DEBUG_LOGGER, "temporalio.core", "temporalio.workflow", "temporalio.activity"}
+        | package_logger_names("seceng_common")
+    )
+    _keep_temporal_messages_fixed()
     formatter = OperationalFormatter(
         scrubber,
         messages
         | SHARED_MESSAGES
+        | _core_messages()
         | {STEP_DEBUG_MESSAGE, "Worker HTTP request finished", "Worker command finished"},
         logger_names,
         dropped_fields_sink=log_field_drops.bind(component)
@@ -336,6 +342,34 @@ def install_operational_logging(
 
 
 _LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "exception", "critical"})
+
+
+def _keep_temporal_messages_fixed() -> None:
+    """Stop Temporal's logger adapters appending execution details to messages.
+
+    The appended text would make every workflow and activity message differ
+    from its registered literal; the identifiers it carried are not lost,
+    since the step context supplies them as fields.
+    """
+    try:
+        from temporalio import activity, workflow
+    except ImportError:
+        return
+    workflow.logger.workflow_info_on_message = False
+    activity.logger.activity_info_on_message = False
+
+
+def _core_messages() -> frozenset[str]:
+    # The fixed replacements of seceng_common.temporal_runtime.CoreLogFilter.
+    return frozenset(
+        {
+            "Temporal Core: nondeterminism detected",
+            "Temporal Core: workflow task failed",
+            "Temporal Core: activity task problem",
+            "Temporal Core: task queue poll problem",
+            "Temporal Core warning",
+        }
+    )
 
 
 def package_logger_names(*packages: str) -> set[str]:
