@@ -65,6 +65,20 @@ class SystemDService:
         """
         return self._systemctl('is-active', '--quiet', self.name, check=False) == 0
 
+    def restart_count(self) -> int:
+        """Return systemd's NRestarts for this unit, or raise if it cannot be read."""
+        result = self._run_systemctl('show', '--property=LoadState,NRestarts', self.name, timeout=2)
+        try:
+            fields = dict(line.split('=', 1) for line in result.stdout.decode('ascii').splitlines())
+            if fields.get('LoadState') != 'loaded':
+                raise ValueError('service is not loaded')
+            value = fields['NRestarts']
+        except (UnicodeDecodeError, ValueError, KeyError) as err:
+            raise SystemDError(f'systemctl returned an invalid restart count for {self.name}') from err
+        if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 0xFFFFFFFF:
+            raise SystemDError(f'systemctl returned an invalid restart count for {self.name}')
+        return int(value)
+
     def enable(self) -> None:
         """Enable the unit so systemd starts it at boot. Raises SystemDError."""
         self._systemctl('enable', self.name)
@@ -104,6 +118,12 @@ class SystemDService:
         Raises SystemDError if systemctl cannot be executed or outlives its
         timeout, and, unless check is unset, if it exits non-zero.
         """
+        return self._run_systemctl(*arguments, check=check).returncode
+
+    def _run_systemctl(
+        self, *arguments: str, check: bool = True, timeout: int = _TIMEOUT_SECONDS
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Run a bounded systemctl command and retain its output."""
         command = ' '.join(arguments)
         try:
             result = subprocess.run(
@@ -111,14 +131,14 @@ class SystemDService:
                 check=False,
                 capture_output=True,
                 env=utils.clean_env(),
-                timeout=_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as err:
-            raise SystemDError(f'systemctl {command} did not finish within {_TIMEOUT_SECONDS} seconds') from err
+            raise SystemDError(f'systemctl {command} did not finish within {timeout} seconds') from err
         except OSError as err:
             raise SystemDError(f'failed to run systemctl {command}: {err}') from err
         if check and result.returncode != 0:
             raise SystemDError(
                 f'systemctl {command} failed with exit status {result.returncode}{utils.stderr_detail(result.stderr)}'
             )
-        return result.returncode
+        return result

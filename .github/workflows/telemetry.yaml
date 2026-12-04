@@ -1,0 +1,36 @@
+name: Telemetry
+
+on:
+  pull_request:
+    paths:
+      - "telemetry/**"
+      - "charmlib/**"
+      - ".github/workflows/telemetry.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "telemetry/**"
+      - "charmlib/**"
+      - ".github/workflows/telemetry.yaml"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    defaults:
+      run:
+        working-directory: telemetry
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff check --select G .
+      - run: uv run --frozen ruff check --select G ../charmlib/src/charmlibs/seceng
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen mypy src
+      - run: uv run --frozen pytest
