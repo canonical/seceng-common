@@ -8,9 +8,10 @@ import threading
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
 
 from seceng_common.export_metrics import exports
+from seceng_common.no_proxy import opener_for
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -37,6 +38,7 @@ class HeartbeatReporter:
         interval_seconds: float = 60,
         timeout_seconds: float = 5,
         max_body_bytes: int = 16384,
+        failure_threshold: int = 3,
     ) -> None:
         url = urlsplit(endpoint)
         if (
@@ -58,6 +60,8 @@ class HeartbeatReporter:
             or timeout_seconds <= 0
             or type(max_body_bytes) is not int
             or max_body_bytes <= 0
+            or type(failure_threshold) is not int
+            or failure_threshold <= 0
         ):
             raise ValueError("invalid heartbeat limits")
         self._endpoint = endpoint
@@ -66,12 +70,14 @@ class HeartbeatReporter:
         self._interval = interval_seconds
         self._timeout = timeout_seconds
         self._max_body_bytes = max_body_bytes
-        self._opener = build_opener(_NoRedirect())
+        self._opener = opener_for(endpoint, _NoRedirect())
+        self._failure_threshold = failure_threshold
         self._stopping = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._sent = 0
         self._dropped = 0
+        self._consecutive_failures = 0
         exports.observe("heartbeat", 0, 0)
 
     def send_once(self) -> bool:
@@ -103,10 +109,12 @@ class HeartbeatReporter:
         except Exception:
             with self._lock:
                 self._dropped += 1
+                self._consecutive_failures += 1
             exports.observe("heartbeat", 0, 1)
             return False
         with self._lock:
             self._sent += 1
+            self._consecutive_failures = 0
         exports.observe("heartbeat", 1, 0)
         return True
 
@@ -132,6 +140,17 @@ class HeartbeatReporter:
             return True
         thread.join(max(0.0, timeout))
         return not thread.is_alive()
+
+    def reachable(self) -> bool | None:
+        """Whether VMP acknowledges heartbeats; None until that is known.
+
+        A single dropped heartbeat does not mark VMP unreachable, and nothing
+        is claimed before the first acknowledged report.
+        """
+        with self._lock:
+            if self._consecutive_failures >= self._failure_threshold:
+                return False
+            return True if self._sent else None
 
     def counts(self) -> tuple[int, int]:
         """Return sent and dropped counts for operational metrics."""
