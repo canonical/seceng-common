@@ -34,6 +34,8 @@ class StepJournal:
         self._closed = False
         self._dropped = 0
         self._strings_cut = 0
+        self._calls_submitted = 0
+        self._calls_dropped = 0
 
     def _cut(self, value: Any) -> Any:
         if isinstance(value, str):
@@ -61,6 +63,7 @@ class StepJournal:
         with self._lock:
             if self._closed:
                 self._dropped += 1
+                self._calls_dropped += int(kind == "llm_call")
                 return False
             try:
                 if kind not in JOURNAL_RECORD_TYPES or not isinstance(payload, dict):
@@ -81,10 +84,14 @@ class StepJournal:
                     "record_type": kind,
                     "payload": clean,
                 }
-                return self._sink.submit(dumps(record).encode())
+                accepted = self._sink.submit(dumps(record).encode())
             except Exception:
+                accepted = False
                 self._dropped += 1
-                return False
+            if kind == "llm_call":
+                self._calls_submitted += int(accepted)
+                self._calls_dropped += int(not accepted)
+            return accepted
 
     def close(self, timeout: float) -> bool:
         """Drain queued records; false means the file cannot be merged yet."""
@@ -93,5 +100,11 @@ class StepJournal:
         return self._sink.close(timeout)
 
     def counters(self) -> dict[str, int]:
+        """Losses, plus model calls queued and refused, so a merge can count missing calls."""
         with self._lock:
-            return {"dropped": self._dropped + self._sink.dropped, "strings_cut": self._strings_cut}
+            return {
+                "dropped": self._dropped + self._sink.dropped,
+                "strings_cut": self._strings_cut,
+                "llm_calls_submitted": self._calls_submitted,
+                "llm_calls_refused": self._calls_dropped,
+            }

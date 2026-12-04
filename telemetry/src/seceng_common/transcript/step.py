@@ -67,6 +67,7 @@ class StepRecording:
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._journal: StepJournal | None = None
         self._sandboxes: dict[str, CaptureResult | None] = {}
+        self._open: set[str] = set()
         self._lock = threading.Lock()
         self._drops = 0
         self._finished = False
@@ -121,8 +122,15 @@ class StepRecording:
         with self._lock:
             self._drops += count
 
+    def relay_opened(self, sandbox: str) -> None:
+        """Record a registered sandbox, so finishing before it closes reports lost calls."""
+        with self._lock:
+            if sandbox not in self._sandboxes:
+                self._open.add(sandbox)
+
     def relay_closed(self, sandbox: str, result: CaptureResult | None) -> None:
         with self._lock:
+            self._open.discard(sandbox)
             self._sandboxes[sandbox] = result
 
     @contextmanager
@@ -158,6 +166,7 @@ class StepRecording:
                 return self.usage
             self._finished = True
             boxes = dict(self._sandboxes)
+            still_open = len(self._open)
         try:
             if self._tmp is None or self._journal is None:
                 raise OSError("recording unavailable")
@@ -178,6 +187,7 @@ class StepRecording:
                 remaining = _LIMIT
 
                 def claim(directory: Path, name: str, *, local: bool = False) -> int:
+                    """Claim a spool; return how many model calls it holds."""
                     nonlocal remaining
                     item = stack.enter_context(
                         claim_spools(
@@ -191,14 +201,21 @@ class StepRecording:
                     )
                     remaining -= item.size_bytes
                     claims.append(item)
-                    return len(item.records)
+                    return sum(r.record_type == "llm_call" for r in item.records)
 
+                local_calls = 0
                 if drained:
                     try:
-                        claim(root, "agent.jsonl", local=True)
+                        local_calls = claim(root, "agent.jsonl", local=True)
                     except Exception:
                         dropped += 1
-                lost_calls = 0
+                # Refused local calls are already in ``dropped``; queued ones that never
+                # reached the merged file are not. Either keeps the call index incomplete.
+                unmerged = max(0, losses["llm_calls_submitted"] - local_calls)
+                lost_calls = losses["llm_calls_refused"] + unmerged
+                # The calls of a sandbox still open cannot be counted; at least one is unknown.
+                unrecorded = unmerged + still_open
+                lost_calls += still_open
                 for name, capture in boxes.items():
                     if capture is None:
                         dropped += 1
@@ -207,9 +224,10 @@ class StepRecording:
                     if self.relay_root is not None and capture.drained and capture.spool_usable:
                         with suppress(Exception):
                             recorded = claim(self.relay_root, name + ".jsonl")
+                    unrecorded += max(0, capture.observed - recorded)
                     lost_calls += max(0, capture.observed - recorded)
                 writer.account_journal_losses(
-                    dropped=dropped + lost_calls,
+                    dropped=dropped + unrecorded,
                     strings_cut=losses["strings_cut"],
                     missing_calls=lost_calls,
                 )
