@@ -50,6 +50,7 @@ SHARED_MESSAGES = frozenset(
         "relay spool sweep failed",
         "relay tracing unavailable",
         "step recovery tracing unavailable",
+        "Task queue polls cannot be read; the queue poll is unchecked",
     }
 )
 """Fixed messages logged by this library, registered by every installed handler."""

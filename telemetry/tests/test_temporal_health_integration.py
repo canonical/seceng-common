@@ -4,14 +4,14 @@ import asyncio
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from temporalio import activity, workflow
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
-from seceng_common.temporal_health import ActivityTracker, last_poller_access
+from seceng_common.temporal_health import ActivityTracker, last_poller_access, observe_polls
 
 
 @workflow.defn
@@ -64,6 +64,15 @@ def test_real_worker_counts_activities_without_changing_results(synchronous):
                 assert workflow_access is not None and workflow_access.utcoffset() is not None
                 tracker.record_poll(queue, access)
                 assert tracker.snapshot()["last_polls"][queue] == access.isoformat()
+                # A server that answers: the poll is checked, never unchecked.
+                observed = ActivityTracker()
+                await observe_polls(
+                    env.client, observed, queue, task_types=("workflow", "activity")
+                )
+                recorded = datetime.fromisoformat(observed.snapshot()["last_polls"][queue])
+                # Both pollers keep polling, so a later read is never older.
+                assert recorded >= min(access, workflow_access)
+                assert "unchecked_polls" not in observed.snapshot()
 
                 class OtherClient:
                     identity = "a-different-worker"

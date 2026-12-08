@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request
 
 from seceng_common.export_metrics import exports
+from seceng_common.health import UNCHECKED_POLLS
 from seceng_common.no_proxy import opener_for
 
 
@@ -26,6 +27,8 @@ class HeartbeatReporter:
     """Send bounded, best-effort heartbeats on a dedicated daemon thread.
 
     The snapshot callback must return content-free fields accepted by the VMP API.
+    Unchecked polls are for the local health file and are not sent: the VMP API's
+    heartbeat has no such field, and there the queue simply reports no poll.
     Failures are counted and do not propagate into the worker's main loop.
     """
 
@@ -86,6 +89,7 @@ class HeartbeatReporter:
             body = self._snapshot()
             if not isinstance(body, dict):
                 raise ValueError("invalid heartbeat snapshot")
+            body = {key: value for key, value in body.items() if key != UNCHECKED_POLLS}
             payload = json.dumps(body, allow_nan=False, separators=(",", ":")).encode()
             if len(payload) > self._max_body_bytes:
                 raise ValueError("heartbeat too large")

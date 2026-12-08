@@ -9,7 +9,7 @@ import pathlib
 import ops
 import pytest
 
-from charmlibs.seceng.health import status_from_health_file
+from charmlibs.seceng.health import UNCHECKED_POLL_STATUS, status_from_health_file
 
 NOW = datetime.datetime(2026, 11, 18, 12, 0, tzinfo=datetime.UTC)
 
@@ -85,3 +85,45 @@ def test_optional_poll_progress_for_continuous_workers(tmp_path: pathlib.Path) -
     for polls in ({}, {'queue': None}, {'queue': '2026-11-18T11:54:59+00:00'}):
         path.write_text(json.dumps(_report(last_polls=polls)))
         assert isinstance(status(), ops.WaitingStatus)
+
+
+def _progress(path: pathlib.Path) -> ops.StatusBase:
+    return status_from_health_file(
+        path, now=NOW, max_age=datetime.timedelta(minutes=3), progress_max_age=datetime.timedelta(minutes=5)
+    )
+
+
+@pytest.mark.parametrize(
+    'polls',
+    [{}, {'queue': None}, {'queue': '2026-11-18T11:00:00+00:00'}],
+    ids=['never-polled', 'no-poller', 'stale-poll'],
+)
+def test_a_queue_whose_pollers_temporal_refused_to_show_is_active_and_says_so(
+    tmp_path: pathlib.Path, polls: dict[str, str | None]
+) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(last_polls=polls, unchecked_polls=['queue'])))
+    status = _progress(path)
+    assert status == ops.ActiveStatus(UNCHECKED_POLL_STATUS)
+    assert status.message == 'worker preflight is ready; queue poll unchecked: DescribeTaskQueue denied'
+
+
+def test_only_the_refused_queue_skips_its_poll_check(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(last_polls={'other': None}, unchecked_polls=['queue'])))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues')
+    path.write_text(json.dumps(_report(last_polls={'other': NOW.isoformat()}, unchecked_polls=['queue'])))
+    assert _progress(path) == ops.ActiveStatus(UNCHECKED_POLL_STATUS)
+    # Dependencies and preflight still decide first.
+    path.write_text(json.dumps(_report(unchecked_polls=['queue'], dependencies={'temporal': False})))
+    assert isinstance(_progress(path), ops.BlockedStatus)
+    # Without the progress check the field changes nothing.
+    path.write_text(json.dumps(_report(unchecked_polls=['queue'])))
+    assert _status(path) == ops.ActiveStatus('worker preflight is ready')
+
+
+@pytest.mark.parametrize('unchecked', ['queue', [1], ['q'] * 33, {'queue': True}])
+def test_a_malformed_unchecked_list_is_unavailable(tmp_path: pathlib.Path, unchecked: object) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(last_polls={'queue': NOW.isoformat()}, unchecked_polls=unchecked)))
+    assert _progress(path) == ops.WaitingStatus('worker health is unavailable')

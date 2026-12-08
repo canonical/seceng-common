@@ -17,6 +17,8 @@ from typing import Any
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,99}\Z")
 STEP_OUTCOMES = frozenset({"success", "failure", "needs_human_input", "cancelled", "unknown"})
+#: Queues whose poller records Temporal refused to show; in the health file only.
+UNCHECKED_POLLS = "unchecked_polls"
 _MAX_BYTES = 16384
 
 
@@ -29,11 +31,13 @@ def write_health_file(
     last_step_outcome: str | None = None,
     last_error_class: str | None = None,
     task_queues: list[str] | None = None,
+    unchecked_polls: list[str] | None = None,
 ) -> bool:
     """Publish a content-free snapshot; failure never propagates to the worker.
 
     The parent directory must already exist and be controlled by the worker or
     its charm. Readers see a complete old or new file, never a partial write.
+    ``unchecked_polls`` names the queues whose polls Temporal refused to show.
     """
     temp_path: str | None = None
     try:
@@ -85,6 +89,14 @@ def write_health_file(
             ):
                 raise ValueError("invalid queues")
             report["task_queues"] = list(task_queues)
+        if unchecked_polls is not None:
+            if (
+                not isinstance(unchecked_polls, list)
+                or len(unchecked_polls) > 32
+                or not all(isinstance(q, str) and _NAME.fullmatch(q) for q in unchecked_polls)
+            ):
+                raise ValueError("invalid unchecked queues")
+            report[UNCHECKED_POLLS] = sorted(set(unchecked_polls))
         encoded = json.dumps(report, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > _MAX_BYTES:
             raise ValueError("health report too large")
@@ -145,6 +157,7 @@ class LocalHealthReporter:
                 last_step_outcome=report.get("last_step_outcome"),
                 last_error_class=report.get("last_error_class"),
                 task_queues=report.get("task_queues"),
+                unchecked_polls=report.get(UNCHECKED_POLLS),
             )
         except Exception:
             return False

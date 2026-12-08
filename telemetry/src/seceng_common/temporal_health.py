@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import threading
 from collections.abc import Mapping
@@ -16,10 +17,14 @@ from temporalio.api.enums.v1 import TaskQueueType
 from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import DescribeTaskQueueRequest
 from temporalio.exceptions import CancelledError
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
 
-from seceng_common.health import STEP_OUTCOMES
+from seceng_common.health import STEP_OUTCOMES, UNCHECKED_POLLS
 from seceng_common.step_debug import step_debug_scope
+
+logger = logging.getLogger(__name__)
+_QUEUE = re.compile(r"[A-Za-z0-9_.:/+-]{1,100}")
 
 
 def _returned_outcome(result: Any) -> str | None:
@@ -41,6 +46,8 @@ class ActivityTracker(Interceptor):
 
     An activity start is not a Temporal poll. Poll timestamps are recorded only
     from Temporal's task-queue poller records, never inferred from activity starts.
+    A queue whose poller records Temporal refuses to show this identity is
+    unchecked rather than unpolled (see :func:`observe_polls`).
     Snapshot access is safe from a heartbeat thread while activities run.
     """
 
@@ -51,6 +58,7 @@ class ActivityTracker(Interceptor):
         self._last_error_class: str | None = None
         self._last_step_outcome: str | None = None
         self._last_polls: dict[str, datetime] = {}
+        self._unchecked_polls: set[str] = set()
 
     def intercept_activity(self, next: ActivityInboundInterceptor) -> ActivityInboundInterceptor:
         return _TrackedActivity(next, self)
@@ -77,7 +85,7 @@ class ActivityTracker(Interceptor):
 
     def record_poll(self, queue: str, timestamp: datetime) -> None:
         """Record a real server-observed poll timestamp, without moving it backwards."""
-        if not re.fullmatch(r"[A-Za-z0-9_.:/+-]{1,100}", queue):
+        if not _QUEUE.fullmatch(queue):
             raise ValueError("invalid queue")
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("poll timestamp must be timezone-aware")
@@ -87,6 +95,23 @@ class ActivityTracker(Interceptor):
                 raise ValueError("too many queues")
             if queue not in self._last_polls or value > self._last_polls[queue]:
                 self._last_polls[queue] = value
+
+    def record_poll_unchecked(self, queue: str) -> bool:
+        """Record that Temporal refused to show this queue's pollers; True if newly so."""
+        if not _QUEUE.fullmatch(queue):
+            raise ValueError("invalid queue")
+        with self._lock:
+            if queue in self._unchecked_polls:
+                return False
+            if len(self._unchecked_polls) >= 32:
+                raise ValueError("too many queues")
+            self._unchecked_polls.add(queue)
+            return True
+
+    def clear_poll_unchecked(self, queue: str) -> None:
+        """Forget an earlier refusal: the latest answer for this queue was not one."""
+        with self._lock:
+            self._unchecked_polls.discard(queue)
 
     def snapshot(self) -> dict[str, Any]:
         """Return only content-free fields accepted by the VMP API."""
@@ -101,6 +126,9 @@ class ActivityTracker(Interceptor):
                 }
             if self._last_step_outcome is not None:
                 result["last_step_outcome"] = self._last_step_outcome
+            if self._unchecked_polls:
+                # For the local health file only; the heartbeat leaves it out.
+                result[UNCHECKED_POLLS] = sorted(self._unchecked_polls)
             return result
 
 
@@ -131,6 +159,44 @@ async def last_poller_access(
         if poller.identity == identity and poller.HasField("last_access_time")
     ]
     return max(observed) if observed else None
+
+
+async def observe_polls(
+    client: Any,
+    tracker: ActivityTracker,
+    queue: str,
+    *,
+    task_types: tuple[Literal["activity", "workflow"], ...] = ("activity",),
+) -> None:
+    """Record this identity's oldest latest poll across task types, or that it is unchecked.
+
+    Only a PERMISSION_DENIED answer to DescribeTaskQueue leaves the queue
+    unchecked, and the charm then reports the unit Active on its other checks.
+    An answer without this identity's poller records nothing, so the unit
+    waits; any other failure is raised for the caller and records nothing.
+    Either one ends an earlier refusal.
+    """
+    if not task_types:
+        raise ValueError("no Temporal task type")
+    denied = False
+    try:
+        polls = [await last_poller_access(client, queue, task_type=kind) for kind in task_types]
+    except RPCError as exc:
+        denied = exc.status == RPCStatusCode.PERMISSION_DENIED
+        if not denied:
+            raise
+        if tracker.record_poll_unchecked(queue):
+            logger.warning(
+                "Task queue polls cannot be read; the queue poll is unchecked",
+                extra={"error.class": type(exc).__name__},
+            )
+        return
+    finally:
+        if not denied:
+            tracker.clear_poll_unchecked(queue)
+    observed = [poll for poll in polls if poll is not None]
+    if len(observed) == len(polls):
+        tracker.record_poll(queue, min(observed))
 
 
 class _TrackedActivity(ActivityInboundInterceptor):
