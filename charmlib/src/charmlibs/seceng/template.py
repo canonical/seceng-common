@@ -87,10 +87,10 @@ class DpkgReconfigureAction(Action):
     def execute(self) -> None:
         # FIXME: euid check is for tests. Tests should however provide mock commands, instead.
         if os.geteuid() == 0:
-            logging.info("Reconfiguring package")
+            logging.info("Reconfiguring package '%s'", self.package)
             subprocess.check_call(['dpkg-reconfigure', '-fnoninteractive', self.package])
         else:
-            logging.warning("Skipping package reconfiguration without root privileges")
+            logging.warning("Skipping package reconfiguration of '%s' without root privileges", self.package)
 
 
 class SystemctlDaemonReloadAction(Action):
@@ -246,16 +246,18 @@ class TemplateEngine(ops.Object):
                 continue
             if option_type.type == 'secret':
                 if not isinstance(cfg_value, str):
-                    logging.warning("Invalid type for secret configuration option")
+                    logging.warning(
+                        "Invalid type for secret configuration option '%s': %s", name, type(cfg_value).__name__
+                    )
                     continue
                 try:
                     secret_object = self.model.get_secret(id=cfg_value)
                     secret_content = secret_object.get_content(refresh=True)
-                except ops.ModelError:
+                except ops.ModelError as error:
                     # ops narrows to SecretNotFoundError only when Juju's
                     # stderr says "not found", so a secret that exists but was
                     # never granted arrives as the base ModelError.
-                    logging.warning("Configured secret cannot be read", extra={"config_option": name})
+                    logging.warning("Configured secret '%s' cannot be read: %s", name, error)
                     continue
                 setattr(context['secret'], name, secret_content)
                 if dirty_secrets and cfg_value in dirty_secrets:
@@ -310,7 +312,7 @@ class TemplateEngine(ops.Object):
             try:
                 template_config = TemplateConfig.model_validate(yaml.safe_load(file))  # type: ignore[no-untyped-call]
             except pydantic.ValidationError:
-                logging.error("Invalid templates configuration")
+                logging.error("Invalid templates configuration '%s'", filepath)
                 raise
 
         for debconf_entry in template_config.debconf:
@@ -330,9 +332,14 @@ class TemplateEngine(ops.Object):
 
         try:
             value, accesses = self._evaluate_template(entry.template, context=context)
-        except TemplateError:
+        except TemplateError as e:
             if entry.silentfail:
-                logging.debug("Skipping debconf option with missing template input")
+                logging.debug(
+                    "Skipping debconf option '%s' for package '%s' with missing template input: %s",
+                    entry.name,
+                    entry.package,
+                    e.__cause__,
+                )
                 return []
             else:
                 raise
@@ -357,7 +364,7 @@ class TemplateEngine(ops.Object):
         except subprocess.CalledProcessError as e:
             raise ValueError(f"failed to run debconf-set-selections: exit code {e.returncode}")
         else:
-            logging.info("Configured debconf option")
+            logging.info("Configured debconf option '%s' for package '%s'", entry.name, entry.package)
 
         self.state.info[f'debconf:{entry.name}'] = TemplateInfo(
             hash=template_hash,
@@ -389,9 +396,9 @@ class TemplateEngine(ops.Object):
 
             try:
                 content, accesses = self._evaluate_template(entry.template, context=context)
-            except TemplateError:
+            except TemplateError as e:
                 if entry.silentfail:
-                    logging.debug("Skipping file with missing template input")
+                    logging.debug("Skipping file '%s' with missing template input: %s", entry.name, e.__cause__)
                     return []
                 else:
                     raise
@@ -406,7 +413,7 @@ class TemplateEngine(ops.Object):
         else:
             raise RuntimeError("BUG: entry should have been validated")
 
-        logging.info("Created templated file")
+        logging.info("Created templated file '%s'", entry.name)
 
         self.state.info[f'file:{entry.name}'] = TemplateInfo(
             hash=template_hash,

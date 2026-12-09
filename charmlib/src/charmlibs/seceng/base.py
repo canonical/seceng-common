@@ -185,12 +185,12 @@ class SecEngCharmBase(ops.CharmBase):
             self._install_secrets_file(self.charm_dir / self.secrets_config, filter_secrets=filter_secrets)
 
     def _install_secrets_file(self, filepath: pathlib.Path, *, filter_secrets: set[str] = set()) -> None:
-        logging.debug("Reading secrets configuration")
+        logging.debug("Reading secrets configuration '%s'", filepath)
         with open(filepath, 'r') as file:
             try:
                 all_secrets = SecretsRoot.model_validate(yaml.safe_load(file))  # type: ignore[no-untyped-call]
             except pydantic.ValidationError:
-                logging.error("Invalid secrets configuration")
+                logging.error("Invalid secrets configuration '%s'", filepath)
                 raise
 
         debconf_packages: set[str] = set()
@@ -203,12 +203,12 @@ class SecEngCharmBase(ops.CharmBase):
             if name not in all_secrets:
                 continue
             if not isinstance(secret_id, str):
-                logging.warning("Invalid type for secret configuration option")
+                logging.warning("Invalid type for secret configuration option '%s': %s", name, type(secret_id).__name__)
                 continue
             if filter_secrets and secret_id not in filter_secrets:
                 continue
 
-            logging.debug("Installing configured secret")
+            logging.debug("Installing configured secret '%s'", name)
             secret_entry = all_secrets[name]
 
             secret_object = self.model.get_secret(id=secret_id)
@@ -227,7 +227,7 @@ class SecEngCharmBase(ops.CharmBase):
                     raise ValueError(f"failed to escape debconf value: exit code {e.returncode}") from None
                 debconf_packages.add(debconf_entry.package)
                 debconf_selections.append(f'{debconf_entry.package} {debconf_entry.name} password {value}')
-                logging.info("Queued debconf option")
+                logging.info("Queued debconf option '%s' for package '%s'", debconf_entry.name, debconf_entry.package)
 
             for file_entry in secret_entry.files:
                 with utils.open_file_secure(
@@ -238,7 +238,7 @@ class SecEngCharmBase(ops.CharmBase):
                     create_parents=True,
                 ) as f:
                     f.write(file_entry.template.format(**secret_content))
-                logging.info("Created configured secrets file")
+                logging.info("Created configured secrets file '%s'", file_entry.name)
 
         if debconf_selections:
             try:
@@ -252,7 +252,7 @@ class SecEngCharmBase(ops.CharmBase):
             except subprocess.CalledProcessError as e:
                 raise ValueError(f"failed to run debconf-set-selections: exit code {e.returncode}")
             else:
-                logging.info("Applied debconf options", extra={"count": len(debconf_selections)})
+                logging.info("Applied %d debconf options", len(debconf_selections))
         else:
             logging.debug("No debconf options configured.")
 

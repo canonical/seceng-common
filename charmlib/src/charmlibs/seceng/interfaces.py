@@ -66,6 +66,18 @@ def safe_json_decoder() -> collections.abc.Iterator[collections.abc.Callable[[st
             logging.warning("".join(stack_format))
 
 
+def _rejection(error: Exception) -> str:
+    """Name an invalid relation data error and the fields it rejected, never their values.
+
+    A pydantic message quotes each rejected input, which for a local service
+    relation can be a credential, so only each error's location is kept.
+    """
+    if not isinstance(error, pydantic.ValidationError):
+        return type(error).__name__
+    fields = dict.fromkeys('.'.join(map(str, detail['loc'])) for detail in error.errors(include_input=False))
+    return f"{type(error).__name__} in {', '.join(field or '(model)' for field in fields)}"
+
+
 class BaseRelationData(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(validate_by_name=True)
 
@@ -368,8 +380,10 @@ class _LocalProvider[
 
         try:
             data = self.requirer_data_type.load_from_relation(event.relation, remote_unit)
-        except pydantic.ValidationError:
-            logging.warning("Local service requirer provided invalid relation data")
+        except pydantic.ValidationError as e:
+            logging.warning(
+                "Local service requirer '%s' provided invalid relation data: %s", remote_unit.name, _rejection(e)
+            )
             return
 
         if data.is_local:
@@ -424,8 +438,8 @@ class _LocalProvider[
         )
         try:
             relation.save(data, self.charm.unit)
-        except ops.ModelError:
-            logging.error("Failed to update local service relation data")
+        except ops.ModelError as e:
+            logging.exception("Failed to update local service relation %s/%d data: %s", relation.name, relation.id, e)
 
     def clear_pending_requirers(self) -> None:
         """Mark all work for requirers done."""
@@ -556,26 +570,32 @@ class _LocalRequirer[
         if not remote_unit:
             return
         if not event.relation.data[remote_unit]:
-            logging.debug("Local service provider has no relation data yet")
+            logging.debug("Local service provider '%s' has no relation data yet", remote_unit.name)
             return
 
         try:
             data = type(self).provider_data_type.load_from_relation(event.relation, remote_unit)
-        except (pydantic.ValidationError, ValueError):
-            logging.warning("Local service provider supplied invalid relation data")
+        except (pydantic.ValidationError, ValueError) as e:
+            logging.warning(
+                "Local service provider '%s' supplied invalid relation data: %s", remote_unit.name, _rejection(e)
+            )
             return
 
         if not data.is_local:
             return
 
         if self.provider_unit is None:
-            logging.info("Connected to local service provider")
+            logging.info("Connected to local service provider '%s'", remote_unit.name)
             self.on.connected.emit(
                 relation=event.relation,
                 unit=remote_unit,
             )
         elif self.provider_unit != remote_unit.name:
-            logging.error("Cannot connect to a second local service provider")
+            logging.error(
+                "Cannot connect to a second local service provider '%s': already connected to '%s'",
+                remote_unit.name,
+                self.provider_unit,
+            )
             return
 
         previously_ready = self.ready
@@ -587,7 +607,7 @@ class _LocalRequirer[
             data=data,
         )
         if self.ready and not previously_ready:
-            logging.info("Local service provider ready")
+            logging.info("Local service provider '%s' ready", remote_unit.name)
             self.on.ready.emit(
                 relation=event.relation,
                 unit=remote_unit,
@@ -601,7 +621,7 @@ class _LocalRequirer[
         if self.provider_unit is None or remote_unit.name != self.provider_unit:
             return
 
-        logging.info("Disconnected from local service provider")
+        logging.info("Disconnected from local service provider '%s'", remote_unit.name)
         # old_provider_unit = self.provider_unit
         # old_data = self.provider_data
         self.provider_unit = None
