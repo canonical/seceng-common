@@ -134,3 +134,25 @@ class ReaderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_load_transcript_returns_nothing_from_a_transcript_without_an_outcome(tmp_path):
+    import gzip as _gzip
+    import json as _json
+
+    import pytest as _pytest
+
+    from seceng_common.transcript.reader import load_transcript
+
+    path = tmp_path / "t.gz"
+    meta = {
+        "schema_version": "vmp.transcript.v1",
+        "seq": 0,
+        "ts": "2026-12-09T00:00:00+00:00",
+        "record_type": "step_meta",
+        "otel.trace_id": None,
+    }
+    with _gzip.open(path, "wt") as out:
+        out.write(_json.dumps(meta) + "\n")
+    with _pytest.raises(ValueError, match="no outcome"):
+        load_transcript(path, max_uncompressed_bytes=1 << 20)

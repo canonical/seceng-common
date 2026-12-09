@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import heapq
+import logging
 import os
+import re
+import signal
 import tempfile
 import threading
 import uuid
@@ -12,6 +15,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
+from types import FrameType
 from typing import Any
 
 from seceng_common.export_metrics import exports
@@ -28,6 +32,35 @@ from seceng_common.transcript.writer import TranscriptWriter
 
 _LIMIT = 256 * 1024 * 1024
 _LINE_LIMIT = 32 * 1024 * 1024
+_SPAN_KINDS = frozenset({"AGENT", "TOOL", "CHAIN"})
+_ERROR_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,99}\Z")
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def sigterm_raises() -> Iterator[None]:
+    """Turn SIGTERM into ``SystemExit`` in the main thread for this scope.
+
+    A worker that runs a step outside Temporal (a CLI or a demo server) wraps the
+    step in this, so ``finish`` in its ``finally`` still runs when systemd stops
+    the unit. Under Temporal, stop the worker with ``Worker.shutdown()`` from the
+    signal handler instead: it cancels running activities, which reach their
+    ``finally`` the same way.
+    """
+
+    def stop(_signum: int, _frame: FrameType | None) -> None:
+        raise SystemExit(128 + signal.SIGTERM)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _error_name(exc: BaseException) -> str:
+    name = type(exc).__name__
+    return name if _ERROR_NAME.fullmatch(name) else "Other"
 
 
 class StepRecording:
@@ -36,6 +69,7 @@ class StepRecording:
     Registration and forwarding are independent of this object. If the private
     worker disk is unavailable, an attributed sandbox can still use its listener.
     Neither a step token nor an object-store credential is persisted for recovery.
+    ``finish`` must run on cancellation too; see :func:`sigterm_raises`.
     """
 
     def __init__(
@@ -134,15 +168,34 @@ class StepRecording:
             self._sandboxes[sandbox] = result
 
     @contextmanager
-    def span(self, name: str, attributes: dict[str, Any]) -> Iterator[str]:
+    def span(self, name: str, attributes: dict[str, Any], *, kind: str = "AGENT") -> Iterator[str]:
+        """Record a nested span; records emitted inside it take it as their parent.
+
+        The parent is the span open in this task or thread, so concurrent
+        candidates keep separate trees.
+        """
+        if kind not in _SPAN_KINDS:
+            raise ValueError("invalid span kind")
         span = uuid.uuid4().hex[-16:]
         start = monotonic()
-        self.emit(
-            "span_start", {"name": name, "kind": "AGENT", "span_id": span, "attributes": attributes}
+        parent = self._journal.current_span() if self._journal is not None else None
+        opened = self.emit(
+            "span_start",
+            {
+                "name": name,
+                "kind": kind,
+                "span_id": span,
+                "parent_span_id": parent,
+                "attributes": attributes,
+            },
         )
         error = None
         try:
-            yield span
+            if opened and self._journal is not None:
+                with self._journal.span_scope(span):
+                    yield span
+            else:
+                yield span
         except BaseException as exc:
             error = type(exc).__name__
             raise
@@ -157,23 +210,49 @@ class StepRecording:
                 },
             )
 
+    def _fallback_counters(self, known_calls: int) -> dict[str, Any]:
+        """Counters VMP accepts when no transcript writer was ever created."""
+        with self._lock:
+            dropped = self._drops
+        return {
+            "records_written": 0,
+            "records_dropped": dropped + known_calls,
+            "llm_calls": known_calls,
+            "tool_calls": 0,
+            "calls_without_cost": known_calls,
+            "strings_cut": 0,
+            "truncated": False,
+        }
+
     def finish(
         self, status: str, upload: Callable[[Path], str], error_class: str | None = None
     ) -> dict[str, Any]:
-        """Return fields safe to add to VMP's usage block, even after an upload failure."""
+        """Return fields safe to add to VMP's usage block, even after an upload failure.
+
+        ``transcript_counters`` is always present, so VMP can tell calls that were
+        lost from no calls at all. When nothing was published, ``transcript_error``
+        names the failure class and a fixed warning is logged; ``calls`` is sent
+        only with a registered artifact, which VMP requires for a call index.
+        """
         with self._lock:
             if self._finished:
                 return self.usage
             self._finished = True
             boxes = dict(self._sandboxes)
             still_open = len(self._open)
+        writer: TranscriptWriter | None = None
+        claims: list[SpoolClaim] = []
+        published = False
         try:
             if self._tmp is None or self._journal is None:
                 raise OSError("recording unavailable")
             root = Path(self._tmp.name)
             drained = self._journal.close(2.0)
             losses = self._journal.counters()
-            dropped = self._drops + losses["dropped"] + int(not drained)
+            # Every record still queued in an undrained journal is lost, not just one.
+            dropped = (
+                self._drops + losses["dropped"] + (0 if drained else max(1, losses["pending"]))
+            )
             writer = TranscriptWriter(
                 root / "transcript.jsonl.gz",
                 self.scrubber,
@@ -183,7 +262,6 @@ class StepRecording:
                 started_at=self.started,
             )
             with ExitStack() as stack:
-                claims: list[SpoolClaim] = []
                 remaining = _LIMIT
 
                 def claim(directory: Path, name: str, *, local: bool = False) -> int:
@@ -235,15 +313,34 @@ class StepRecording:
                     writer.emit(record.record_type, record.payload, timestamp=record.timestamp)
                 written = writer.finish(status, error_class)
                 self.usage = {"transcript_counters": writer.counters()}
-                if written:
-                    artifact = str(uuid.UUID(upload(writer.path)))
-                    self.usage.update(
-                        transcript_artifact_id=artifact, calls=writer.call_summaries()
-                    )
+                if not written:
+                    raise OSError("transcript could not be written")
+                artifact = str(uuid.UUID(upload(writer.path)))
+                self.usage.update(transcript_artifact_id=artifact, calls=writer.call_summaries())
+                published = True
+                try:
                     for item in claims:
                         item.acknowledge()
-        except Exception:
-            pass
+                except Exception as exc:
+                    # Published: the spools stay for retention to sweep and count.
+                    logger.warning(
+                        "Step transcript spools were not released",
+                        extra={"error.class": _error_name(exc)},
+                    )
+        except Exception as exc:
+            if not published:
+                if "transcript_counters" not in self.usage:
+                    self.usage["transcript_counters"] = (
+                        writer.counters()
+                        if writer is not None
+                        else self._fallback_counters(
+                            sum(c.observed for c in boxes.values() if c is not None) + still_open
+                        )
+                    )
+                self.usage["transcript_error"] = _error_name(exc)
+                logger.warning(
+                    "Step transcript was not published", extra={"error.class": _error_name(exc)}
+                )
         finally:
             ok = int("transcript_artifact_id" in self.usage)
             exports.observe("transcript", ok, 1 - ok)

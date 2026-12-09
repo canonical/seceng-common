@@ -450,3 +450,92 @@ class WriterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _deep(levels):
+    value = "leaf"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+class _Unprintable:
+    def __str__(self):
+        raise RuntimeError("no text")
+
+
+def test_a_record_that_cannot_be_serialised_is_dropped_and_the_rest_published(tmp_path):
+    from seceng_common.transcript.reader import read_transcript
+
+    path = tmp_path / "t.gz"
+    writer = TranscriptWriter(path, Scrubber(), {}, {})
+    assert writer.emit("tool_result", {"result": _deep(5000)}) is None
+    assert writer.emit("tool_result", {"result": _Unprintable()}) is None
+    assert writer.emit("decision", {"choice": "kept"}) is not None
+    assert writer.finish("success")
+    records = list(read_transcript(path, max_uncompressed_bytes=1 << 20))
+    assert [r["record_type"] for r in records] == ["step_meta", "decision", "outcome"]
+    assert records[-1]["counters"]["records_dropped"] == 2
+
+
+def test_an_unreadable_cost_drops_its_record_instead_of_the_transcript(tmp_path):
+    from seceng_common.transcript.reader import read_transcript
+
+    path = tmp_path / "t.gz"
+    writer = TranscriptWriter(path, Scrubber(), {}, {})
+    call = {"conversation": "c", "messages": [], "model": "m", "cost_usd": Decimal("1E+400")}
+    writer.emit("llm_call", call)
+    assert writer.finish("success")
+    records = list(read_transcript(path, max_uncompressed_bytes=1 << 20))
+    assert [r["record_type"] for r in records] == ["step_meta", "outcome"]
+    assert writer.call_summaries()[0]["reported_cost_usd"] is None
+
+
+def test_conversations_that_redact_alike_never_share_a_prefix(tmp_path):
+    from seceng_common.transcript.reader import read_transcript
+
+    path = tmp_path / "t.gz"
+    writer = TranscriptWriter(path, Scrubber(["A1", "B2"]), {}, {})
+    assert writer.emit("llm_call", {"conversation": "conv-A1", "messages": ["one"]}) is not None
+    assert writer.emit("llm_call", {"conversation": "conv-B2", "messages": ["one", "two"]}) is None
+    assert writer.finish("success")
+    calls = [
+        r
+        for r in read_transcript(path, max_uncompressed_bytes=1 << 20)
+        if r["record_type"] == "llm_call"
+    ]
+    assert len(calls) == 1 and calls[0]["prefix_seq"] is None
+
+
+def test_a_symlinked_parent_still_publishes_with_matching_counters(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    writer = TranscriptWriter(tmp_path / "link" / "t.gz", Scrubber(), {}, {})
+    writer.emit("decision", {"choice": "x"})
+    assert writer.finish("success")
+    assert read_records(real / "t.gz")[-1]["counters"] == writer.counters()
+
+
+def test_a_call_dropped_at_the_cap_keeps_a_seq_no_record_uses(tmp_path):
+    path = tmp_path / "t.gz"
+    writer = TranscriptWriter(path, Scrubber(), {}, {}, max_bytes=600)
+    writer.emit("llm_call", {"conversation": "c", "messages": ["x" * 2000], "model": "m"})
+    assert writer.finish("success")
+    records = read_records(path)
+    truncated = [r for r in records if r["record_type"] == "truncated"]
+    assert len(truncated) == 1
+    assert writer.call_summaries()[0]["seq"] not in {r["seq"] for r in records}
+
+
+def test_cache_writes_are_totalled_but_not_sent_in_the_call_index(tmp_path):
+    path = tmp_path / "t.gz"
+    writer = TranscriptWriter(path, Scrubber(), {}, {})
+    for tokens in (3, 4):
+        writer.emit(
+            "llm_call",
+            {"conversation": "c", "messages": [], "model": "m", "cache_write_tokens": tokens},
+        )
+    assert writer.finish("success")
+    assert read_records(path)[-1]["usage"][0]["cache_write_tokens"] == 7
+    assert all("cache_write_tokens" not in call for call in writer.call_summaries())

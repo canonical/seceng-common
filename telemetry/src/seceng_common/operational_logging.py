@@ -50,6 +50,8 @@ SHARED_MESSAGES = frozenset(
         "relay spool sweep failed",
         "relay tracing unavailable",
         "step recovery tracing unavailable",
+        "Step transcript was not published",
+        "Step transcript spools were not released",
         "Task queue polls cannot be read; the queue poll is unchecked",
     }
 )

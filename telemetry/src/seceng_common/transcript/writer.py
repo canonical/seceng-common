@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import hashlib
 import math
 import os
 import re
@@ -20,8 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from seceng_common.genai import RecordedModelCalls, model_call_parent
-from seceng_common.json_codec import dumps
+from seceng_common.json_codec import dumps, float_range
 from seceng_common.scrubber import Scrubber
+from seceng_common.transcript.limits import cut_strings
 from seceng_common.transcript.prefix import PrefixEncoder
 
 _ENVELOPE = frozenset({"schema_version", "seq", "ts", "record_type"})
@@ -38,6 +38,9 @@ _TEXT_SUMMARY = (
     "error_class",
 )
 _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens")
+#: Kept in the outcome's totals, but not in the call summaries VMP indexes: its
+#: call index has no such column yet.
+_PRIVATE_TOKEN_FIELDS = ("cache_write_tokens",)
 _SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}\Z")
 
 
@@ -54,7 +57,10 @@ def _cost(value: Any) -> str | None:
         number = Decimal(text)
     except InvalidOperation:
         return None
-    return text if number.is_finite() and number >= 0 and abs(number.adjusted()) <= 1000 else None
+    # The reader's float bound above, VMP's exponent bound below.
+    if not float_range(number) or number < 0 or number.adjusted() < -1000:
+        return None
+    return text
 
 
 def _summary(payload: dict[str, Any], seq: int, timestamp: str) -> dict[str, Any]:
@@ -69,7 +75,7 @@ def _summary(payload: dict[str, Any], seq: int, timestamp: str) -> dict[str, Any
             and _SAFE_IDENTIFIER.fullmatch(value)
             else None
         )
-    for key in (*_TOKEN_FIELDS, "attempt"):
+    for key in (*_TOKEN_FIELDS, *_PRIVATE_TOKEN_FIELDS, "attempt"):
         value = payload.get(key)
         maximum = 2**31 - 1 if key == "attempt" else 2**63 - 1
         result[key] = value if type(value) is int and 0 <= value <= maximum else None
@@ -107,11 +113,11 @@ def _usage_totals(summaries: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "calls": 0,
                     "calls_without_cost": 0,
                     "reported_cost_usd": None,
-                    **dict.fromkeys(_TOKEN_FIELDS),
+                    **dict.fromkeys((*_TOKEN_FIELDS, *_PRIVATE_TOKEN_FIELDS)),
                 }
             total = groups[key]
             total["calls"] += 1
-            for field in _TOKEN_FIELDS:
+            for field in (*_TOKEN_FIELDS, *_PRIVATE_TOKEN_FIELDS):
                 if call[field] is not None:
                     total[field] = (total[field] or 0) + call[field]
             bill = call["reported_cost_usd"]
@@ -127,9 +133,15 @@ class _LimitReached(Exception):
     pass
 
 
+class _WriteFailed(Exception):
+    """The file itself failed, so nothing written after this can be published."""
+
+
 class TranscriptWriter:
     """Write redacted gzip JSONL under a lock; failures are counted, not raised.
 
+    A record that cannot be scrubbed, cut or serialised is dropped and counted;
+    only a failure to create or write the file makes the transcript unpublishable.
     The cap is measured on uncompressed JSONL.
     """
 
@@ -148,14 +160,18 @@ class TranscriptWriter:
         started_at: datetime | None = None,
     ) -> None:
         self._path, self._scrubber = path, scrubber
+        # Resolved once: the parent is fsynced after the last record, and a
+        # symlinked parent must not then refuse a transcript that was written.
+        self._directory = Path(os.path.realpath(path.parent))
         self._tracing = tracing
         self._model_calls = RecordedModelCalls.configured(traceparent or model_call_parent())
-        self._prefix = PrefixEncoder(scrubber)
+        self._prefix = PrefixEncoder(scrubber, cut=self._cut)
         self._current_span: ContextVar[str | None] = ContextVar("transcript_span", default=None)
         self._lock = threading.RLock()
         self._file: Any = None
         self._raw_file: Any = None
         self._next_seq = 0
+        self._record_seq = -1
         self._started_at = time.monotonic()
         self._written_bytes = 0
         self._closed = False
@@ -193,48 +209,41 @@ class TranscriptWriter:
             self._counts["records_dropped"] += 1
 
     def _cut(self, value: Any) -> Any:
-        if isinstance(value, str):
-            data = value.encode("utf-8")
-            if len(data) <= self._max_string_bytes:
-                return value
-            self._counts["strings_cut"] += 1
-            return {
-                "text": data[: self._max_string_bytes].decode("utf-8", errors="ignore"),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "original_bytes": len(data),
-            }
-        if isinstance(value, list):
-            return [self._cut(item) for item in value]
-        if isinstance(value, dict):
-            # Allow the fixed schema keys even when tests use a tiny value cap.
-            key_limit = max(self._max_string_bytes, 256)
-            if any(len(key.encode("utf-8")) > key_limit for key in value):
-                raise ValueError("oversize dictionary key")
-            return {key: self._cut(item) for key, item in value.items()}
-        return value
+        clean, cut = cut_strings(value, self._max_string_bytes)
+        self._counts["strings_cut"] += cut
+        return clean
+
+    def _allocate(self) -> int:
+        seq = self._next_seq
+        self._next_seq += 1
+        return seq
 
     def _line(self, record: dict[str, Any], *, limit: bool) -> None:
-        line = dumps(record) + "\n"
-        size = len(line.encode("utf-8"))
+        # Serialising and encoding can still refuse this record; nothing is written yet.
+        data = (dumps(record) + "\n").encode("utf-8")
+        size = len(data)
         if limit and self._written_bytes + size > self._max_bytes:
             if record["record_type"] in ("step_meta", "verdict_meta"):
                 raise ValueError("metadata exceeds the transcript cap")
             self._truncated = True
             self._counts["truncated"] = True
-            self._line(self._envelope("truncated", record["seq"]), limit=False)
+            # Its own seq: the dropped record's seq names nothing in the file.
+            self._line(self._envelope("truncated", self._allocate()), limit=False)
             raise _LimitReached
-        if self._file is None:
-            # Transcripts include model content. Create privately and refuse an
-            # existing path, including a symlink; never truncate another file.
-            fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                self._raw_file = os.fdopen(fd, "wb")
-            except Exception:
-                os.close(fd)
-                raise
-            self._file = gzip.open(self._raw_file, "wt", encoding="utf-8")  # noqa: SIM115
-        if self._file.write(line) != len(line):
-            raise OSError("partial transcript write")
+        try:
+            if self._file is None:
+                # Transcripts include model content. Create privately and refuse an
+                # existing path, including a symlink; never truncate another file.
+                fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    self._raw_file = os.fdopen(fd, "wb")
+                except Exception:
+                    os.close(fd)
+                    raise
+                self._file = gzip.GzipFile(fileobj=self._raw_file, mode="wb")
+            self._file.write(data)
+        except Exception as exc:
+            raise _WriteFailed from exc
         self._written_bytes += size
         self._counts["records_written"] += 1
 
@@ -255,13 +264,17 @@ class TranscriptWriter:
         limit: bool = True,
         timestamp: datetime | None = None,
     ) -> int:
-        seq = self._next_seq
-        self._next_seq += 1
+        seq = self._record_seq = self._allocate()
+        history = None
+        if kind == "llm_call":
+            # The prefix encoder scrubs the history itself, keyed by the raw name.
+            history = payload["conversation"], payload["messages"]
+            payload = {k: v for k, v in payload.items() if k not in ("conversation", "messages")}
         clean = self._cut(self._scrubber.value(payload))
         if _ENVELOPE.intersection(clean) or set(clean).intersection(self._identifiers):
             raise ValueError("payload overlaps transcript envelope")
-        if kind == "llm_call":
-            name, messages = clean.pop("conversation"), clean.pop("messages")
+        if history is not None:
+            name, messages = history
             recorded_at = ""
 
             def persist(encoded: dict[str, Any]) -> None:
@@ -315,24 +328,24 @@ class TranscriptWriter:
                 self._counts["tool_calls"] += 1
             if self._failed or self._truncated:
                 if kind == "llm_call":
-                    seq = self._next_seq
-                    self._next_seq += 1
-                    self._summarize_unwritten(payload, seq, timestamp)
+                    self._summarize_unwritten(payload, self._allocate(), timestamp)
+                self._counts["records_dropped"] += 1
+                return None
+            if kind not in _RECORD_TYPES:
                 self._counts["records_dropped"] += 1
                 return None
             try:
-                if kind not in _RECORD_TYPES:
-                    raise ValueError("unsupported record type")
                 return self._append(kind, payload, timestamp=timestamp)
-            except _LimitReached:
-                self._counts["records_dropped"] += 1
-            except (ValueError, TypeError, KeyError, UnicodeError):
-                self._counts["records_dropped"] += 1
-            except Exception:
+            except _WriteFailed:
                 self._failed = True
                 self._counts["records_dropped"] += 1
+            except Exception:
+                # Scrubbing, cutting or serialising this record failed (deep
+                # nesting, a value whose str() raises, a number out of range):
+                # only this record is lost.
+                self._counts["records_dropped"] += 1
             if kind == "llm_call":
-                self._summarize_unwritten(payload, self._next_seq - 1, timestamp)
+                self._summarize_unwritten(payload, self._record_seq, timestamp)
             return None
 
     def _summarize_unwritten(
@@ -346,7 +359,14 @@ class TranscriptWriter:
         neither retained nor inspected after truncation.
         """
         try:
-            keys = (*_TEXT_SUMMARY, *_TOKEN_FIELDS, "attempt", "cost_usd", "latency_seconds")
+            keys = (
+                *_TEXT_SUMMARY,
+                *_TOKEN_FIELDS,
+                *_PRIVATE_TOKEN_FIELDS,
+                "attempt",
+                "cost_usd",
+                "latency_seconds",
+            )
             clean = self._scrubber.value({key: payload[key] for key in keys if key in payload})
             observed_at = (timestamp or datetime.now(UTC)).astimezone(UTC).isoformat()
             self._summaries.append(_summary(clean, seq, observed_at))
@@ -470,7 +490,7 @@ class TranscriptWriter:
                     self._raw_file.flush()
                     os.fsync(self._raw_file.fileno())
                     directory_fd = os.open(
-                        self._path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                        self._directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                     )
                     try:
                         os.fsync(directory_fd)
@@ -532,5 +552,9 @@ class TranscriptWriter:
         return self._path
 
     def call_summaries(self) -> list[dict[str, Any]]:
+        """The content-free call index VMP accepts, one entry per recorded call."""
         with self._lock:
-            return [dict(summary) for summary in self._summaries]
+            return [
+                {key: value for key, value in summary.items() if key not in _PRIVATE_TOKEN_FIELDS}
+                for summary in self._summaries
+            ]

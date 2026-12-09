@@ -558,6 +558,9 @@ source = { editable = "." }
 relay = [
     { name = "httpx" },
 ]
+s3 = [
+    { name = "boto3" },
+]
 temporal = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-common" },
@@ -587,6 +590,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "boto3", marker = "extra == 's3'", specifier = ">=1.35,<2" },
     { name = "httpx", marker = "extra == 'relay'", specifier = ">=0.27,<0.29" },
     { name = "opentelemetry-api", marker = "extra == 'temporal'", specifier = ">=1.45.2,<1.46" },
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
@@ -596,7 +600,7 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
     { name = "temporalio", marker = "extra == 'temporal'", specifier = ">=1.8,<2" },
 ]
-provides-extras = ["relay", "tracing", "temporal"]
+provides-extras = ["relay", "s3", "tracing", "temporal"]
 
 [package.metadata.requires-dev]
 dev = [

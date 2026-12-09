@@ -1,5 +1,7 @@
 """Record the execution's installed worker and interpreter in its private transcript."""
 
+from __future__ import annotations
+
 import json
 import os
 import platform
@@ -33,6 +35,8 @@ def clean_runtime(runtime: dict[str, Any], scrubber: Scrubber) -> dict[str, Any]
         raise ValueError("invalid transcript runtime metadata")
     try:
         clean = scrubber.value(runtime)
+        if not isinstance(clean, dict):
+            raise ValueError
         encoded = json.dumps(clean, sort_keys=True, separators=(",", ":"), allow_nan=False)
         if len(encoded.encode()) > 12 * 1024 or json.loads(encoded) != clean:
             raise ValueError

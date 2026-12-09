@@ -95,6 +95,11 @@ class AsyncRelaySpool:
         return not self._thread.is_alive()
 
     @property
+    def pending(self) -> int:
+        """Records accepted but not yet written: what is lost if the writer never drains."""
+        return self._queue.unfinished_tasks
+
+    @property
     def rejected(self) -> int:
         """Records rejected synchronously, also counted by the caller's recorder."""
         with self._lock:

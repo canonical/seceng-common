@@ -1,16 +1,14 @@
-"""Local prototype for reading and validating a gzip transcript."""
+"""Read and validate a gzip vmp.transcript.v1 file."""
 
 from __future__ import annotations
 
 import gzip
-import json
-import math
 import sys
 from collections.abc import Iterator
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from seceng_common import json_codec
 from seceng_common.transcript.prefix import PrefixDecoder
 
 _TYPES = frozenset(
@@ -27,30 +25,6 @@ _TYPES = frozenset(
         "outcome",
     }
 )
-
-
-def _reject_constant(_value: str) -> None:
-    raise ValueError("non-finite JSON number")
-
-
-def _finite_float(value: str) -> Decimal:
-    try:
-        number = Decimal(value)
-        finite = number.is_finite() and math.isfinite(float(number))
-    except (InvalidOperation, OverflowError):
-        raise ValueError("invalid JSON number") from None
-    if not finite:
-        raise ValueError("non-finite JSON number")
-    return number
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate JSON key")
-        result[key] = value
-    return result
 
 
 def _lines(path: Path, limit: int) -> Iterator[str]:
@@ -74,8 +48,11 @@ def read_transcript(path: Path, *, max_uncompressed_bytes: int) -> Iterator[dict
     """Yield validated records, reconstructing each model-call request history.
 
     Floating-point JSON numbers are returned as Decimal to preserve their wire
-    precision. The caller supplies the decompression limit; object-store and
-    JSON response serialization are pending.
+    precision. The caller supplies the decompression limit.
+
+    Records are yielded as they are read, so a missing outcome, a corrupt tail or
+    a bad prefix raises only after earlier records were yielded. A caller that
+    commits what it reads must buffer, or use :func:`load_transcript`.
     """
     decoder = PrefixDecoder()
     if (
@@ -89,12 +66,7 @@ def read_transcript(path: Path, *, max_uncompressed_bytes: int) -> Iterator[dict
     finished = False
     for count, line in enumerate(_lines(path, max_uncompressed_bytes)):
         try:
-            record = json.loads(
-                line,
-                parse_constant=_reject_constant,
-                parse_float=_finite_float,
-                object_pairs_hook=_unique_object,
-            )
+            record = json_codec.loads(line, float_bounded=True)
         except (ValueError, TypeError, RecursionError):
             raise ValueError("invalid transcript JSON") from None
         if not isinstance(record, dict):
@@ -129,3 +101,12 @@ def read_transcript(path: Path, *, max_uncompressed_bytes: int) -> Iterator[dict
         yield record
     if not finished:
         raise ValueError("transcript has no outcome")
+
+
+def load_transcript(path: Path, *, max_uncompressed_bytes: int) -> list[dict[str, Any]]:
+    """Validate the whole transcript first, then return its records.
+
+    Nothing is returned for a transcript that fails anywhere, so a caller that
+    writes rows from the records never commits part of one.
+    """
+    return list(read_transcript(path, max_uncompressed_bytes=max_uncompressed_bytes))

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,6 +14,10 @@ from seceng_common.json_codec import dumps
 from seceng_common.relay.async_spool import AsyncRelaySpool
 from seceng_common.relay.merge import JOURNAL_RECORD_TYPES
 from seceng_common.scrubber import Scrubber
+from seceng_common.transcript.limits import cut_strings
+
+#: Records that take the current span as their parent when they name none.
+_CHILD_RECORDS = frozenset({"llm_call", "tool_result", "decision", "patch"})
 
 
 class StepJournal:
@@ -20,7 +26,9 @@ class StepJournal:
     The caller provisions an exclusive private spool and must drain it before
     claiming it. The journal does not upload, register, or infer attempt identity.
     Input is scrubbed before size truncation so the stored digest cannot reveal
-    the digest of an unredacted credential.
+    the digest of an unredacted credential. Inside :meth:`span_scope`, records
+    with no parent take the open span as theirs; the scope is local to the task
+    or thread, as for :meth:`TranscriptWriter.span`.
     """
 
     def __init__(self, sink: AsyncRelaySpool, scrubber: Scrubber, *, max_string_bytes: int) -> None:
@@ -36,25 +44,25 @@ class StepJournal:
         self._strings_cut = 0
         self._calls_submitted = 0
         self._calls_dropped = 0
+        self._current_span: ContextVar[str | None] = ContextVar("step_journal_span", default=None)
 
     def _cut(self, value: Any) -> Any:
-        if isinstance(value, str):
-            data = value.encode("utf-8")
-            if len(data) <= self._max_string_bytes:
-                return value
-            self._strings_cut += 1
-            return {
-                "text": data[: self._max_string_bytes].decode("utf-8", errors="ignore"),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "original_bytes": len(data),
-            }
-        if isinstance(value, list):
-            return [self._cut(item) for item in value]
-        if isinstance(value, dict):
-            if any(len(key.encode("utf-8")) > max(256, self._max_string_bytes) for key in value):
-                raise ValueError("oversize record key")
-            return {key: self._cut(item) for key, item in value.items()}
-        return value
+        clean, cut = cut_strings(value, self._max_string_bytes)
+        self._strings_cut += cut
+        return clean
+
+    def current_span(self) -> str | None:
+        """The span open in this task or thread, if any."""
+        return self._current_span.get()
+
+    @contextmanager
+    def span_scope(self, span_id: str) -> Iterator[None]:
+        """Make ``span_id`` the parent of records emitted in this task or thread."""
+        token = self._current_span.set(span_id)
+        try:
+            yield
+        finally:
+            self._current_span.reset(token)
 
     def emit(
         self, kind: str, payload: dict[str, Any], *, timestamp: datetime | None = None
@@ -71,6 +79,9 @@ class StepJournal:
                 when = datetime.now(UTC) if timestamp is None else timestamp
                 if not isinstance(when, datetime) or when.utcoffset() is None:
                     raise ValueError
+                span = self._current_span.get()
+                if kind in _CHILD_RECORDS and span is not None and "parent_span_id" not in payload:
+                    payload = {**payload, "parent_span_id": span}
                 if kind == "llm_call" and "model_traceparent" not in payload:
                     # SDK recorders may finish on a thread without the activity context.
                     parent = model_call_parent() or self._model_parent
@@ -107,4 +118,5 @@ class StepJournal:
                 "strings_cut": self._strings_cut,
                 "llm_calls_submitted": self._calls_submitted,
                 "llm_calls_refused": self._calls_dropped,
+                "pending": self._sink.pending,
             }

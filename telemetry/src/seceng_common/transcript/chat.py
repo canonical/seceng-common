@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-import json
 import math
-import queue
 import re
 import threading
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import Any
 
+from seceng_common import json_codec
 from seceng_common.genai import model_call_parent, model_response_failed
-from seceng_common.relay.sse import _constant, _unique_object
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,99}\Z")
 ChatSink = Callable[[dict[str, Any], datetime], bool]
+#: The body bytes that may wait for the converter before a new observation is dropped.
+DEFAULT_QUEUED_BYTES = 64 * 1024 * 1024
 
 
 class AsyncChatRecorder:
@@ -25,6 +25,12 @@ class AsyncChatRecorder:
     The sink must scrub before it persists content. A successful submission is
     not a durability acknowledgment; the owner must close this recorder and
     drain its sink before producing or uploading a transcript.
+
+    Observations queue by their body bytes, up to ``max_queued_bytes``: a burst
+    is queued whole, and one is dropped, and counted, only when that much
+    already waits. ``close`` waits for the queue to drain, without a limit
+    unless given one; an observation still queued when a bounded close gives
+    up is counted as dropped.
     """
 
     def __init__(
@@ -35,16 +41,16 @@ class AsyncChatRecorder:
         conversation: str,
         key_name: str,
         provider: str,
-        queue_size: int,
         max_observation_bytes: int,
+        max_queued_bytes: int = DEFAULT_QUEUED_BYTES,
     ) -> None:
         if (
             any(
                 not isinstance(value, str) or not _NAME.fullmatch(value)
                 for value in (role, conversation, key_name, provider)
             )
-            or type(queue_size) is not int
-            or queue_size <= 0
+            or type(max_queued_bytes) is not int
+            or max_queued_bytes <= 0
             or type(max_observation_bytes) is not int
             or max_observation_bytes <= 0
         ):
@@ -53,9 +59,13 @@ class AsyncChatRecorder:
         self._role, self._conversation, self._key_name = role, conversation, key_name
         self._provider = provider
         self._max_observation_bytes = max_observation_bytes
-        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=queue_size)
+        self._max_queued_bytes = max_queued_bytes
+        self._items: deque[tuple[dict[str, Any], int]] = deque()
+        self._queued_bytes = 0
         self._lock = threading.Lock()
+        self._ready = threading.Condition(self._lock)
         self._closed = False
+        self._abandoned = False
         self._dropped = 0
         self._sink_rejections = 0
         self._thread = threading.Thread(target=self._run, name="chat-recorder", daemon=True)
@@ -86,20 +96,29 @@ class AsyncChatRecorder:
                     )
                 ):
                     raise ValueError
-                self._queue.put_nowait(
-                    {
-                        "request_json": request,
-                        "response_json": response,
-                        "timestamp": timestamp.astimezone(UTC),
-                        "attempt": observation.get("attempt"),
-                        "latency_seconds": observation.get("latency_seconds"),
-                        "error_class": observation.get("error_class"),
-                        "status_code": observation.get("status_code"),
-                        "parent_span_id": parent,
-                        "model_traceparent": model_call_parent(),
-                        "generation_id": observation.get("generation_id"),
-                    }
+                size = len(request) + len(response or b"")
+                # One larger than the whole bound still goes in alone, behind an empty queue.
+                if self._queued_bytes and self._queued_bytes + size > self._max_queued_bytes:
+                    raise ValueError
+                self._items.append(
+                    (
+                        {
+                            "request_json": request,
+                            "response_json": response,
+                            "timestamp": timestamp.astimezone(UTC),
+                            "attempt": observation.get("attempt"),
+                            "latency_seconds": observation.get("latency_seconds"),
+                            "error_class": observation.get("error_class"),
+                            "status_code": observation.get("status_code"),
+                            "parent_span_id": parent,
+                            "model_traceparent": model_call_parent(),
+                            "generation_id": observation.get("generation_id"),
+                        },
+                        size,
+                    )
                 )
+                self._queued_bytes += size
+                self._ready.notify()
                 return True
             except Exception:
                 self._dropped += 1
@@ -107,9 +126,7 @@ class AsyncChatRecorder:
 
     @staticmethod
     def _object(body: bytes) -> dict[str, Any]:
-        value = json.loads(
-            body, parse_float=Decimal, parse_constant=_constant, object_pairs_hook=_unique_object
-        )
+        value = json_codec.loads(body)
         if not isinstance(value, dict):
             raise ValueError("invalid chat observation")
         return value
@@ -179,13 +196,12 @@ class AsyncChatRecorder:
 
     def _run(self) -> None:
         while True:
-            try:
-                observation = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                with self._lock:
-                    if self._closed and self._queue.empty():
-                        return
-                continue
+            with self._ready:
+                while not self._items and not self._closed:
+                    self._ready.wait()
+                if not self._items or self._abandoned:
+                    return
+                observation, size = self._items.popleft()
             try:
                 if not self._sink(self._convert(observation), observation["timestamp"]):
                     with self._lock:
@@ -195,16 +211,38 @@ class AsyncChatRecorder:
                 with self._lock:
                     self._dropped += 1
             finally:
-                self._queue.task_done()
+                with self._lock:
+                    self._queued_bytes -= size
 
-    def close(self, timeout: float) -> bool:
-        """Stop accepting observations and wait for the queue to drain."""
-        with self._lock:
+    def close(self, timeout: float | None = None) -> bool:
+        """Stop accepting observations and wait for the queue to drain; false if it did not.
+
+        ``None`` waits as long as converting the queue takes. A bounded close that
+        gives up counts every observation still queued as dropped, and the rest are
+        never written, so the count stays honest.
+        """
+        with self._ready:
             self._closed = True
-        if type(timeout) not in (int, float) or not math.isfinite(timeout):
+            self._ready.notify()
+        if timeout is not None and (
+            type(timeout) not in (int, float) or not math.isfinite(timeout)
+        ):
             return False
-        self._thread.join(timeout=max(0.0, timeout))
-        return not self._thread.is_alive()
+        self._thread.join(timeout=None if timeout is None else max(0.0, timeout))
+        if not self._thread.is_alive():
+            return True
+        with self._lock:
+            if not self._abandoned:
+                self._abandoned = True
+                self._dropped += len(self._items)
+                self._items.clear()
+        return False
+
+    @property
+    def pending(self) -> int:
+        """Observations accepted and not yet converted."""
+        with self._lock:
+            return len(self._items)
 
     @property
     def dropped(self) -> int:

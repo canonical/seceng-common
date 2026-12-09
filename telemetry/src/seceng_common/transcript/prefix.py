@@ -1,4 +1,4 @@
-"""Local prototype of transcript request-prefix encoding and reconstruction."""
+"""Encode and reconstruct transcript request histories by shared prefix."""
 
 from __future__ import annotations
 
@@ -12,10 +12,16 @@ from seceng_common.scrubber import Scrubber
 
 
 class PrefixEncoder:
-    """Encode histories only after redaction; one prior history per conversation."""
+    """Encode histories only after redaction; one prior history per conversation.
 
-    def __init__(self, scrubber: Scrubber) -> None:
+    The encoder owns the scrubbing of the conversation name and the messages:
+    callers pass them raw, so two names that redact alike are told apart by the
+    raw name's digest. ``cut``, if given, is applied to the scrubbed messages.
+    """
+
+    def __init__(self, scrubber: Scrubber, *, cut: Callable[[Any], Any] | None = None) -> None:
         self._scrubber = scrubber
+        self._cut = cut
         self._previous: dict[str, tuple[int, list[Any]]] = {}
         self._identities: dict[str, bytes] = {}
         self._last_seq = -1
@@ -41,6 +47,8 @@ class PrefixEncoder:
             if name in self._identities and self._identities[name] != identity:
                 raise ValueError("conversation identifiers collide after redaction")
             clean = self._scrubber.value(messages)
+            if self._cut is not None:
+                clean = self._cut(clean)
             previous = self._previous.get(name)
             prefix_seq = None
             prefix_len = 0

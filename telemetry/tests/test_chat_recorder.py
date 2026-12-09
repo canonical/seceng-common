@@ -17,8 +17,10 @@ def _recorder(sink, **kwargs):
         conversation="candidate",
         key_name="dev",
         provider="openrouter",
-        queue_size=kwargs.get("queue_size", 4),
         max_observation_bytes=8192,
+        **(
+            {"max_queued_bytes": kwargs["max_queued_bytes"]} if "max_queued_bytes" in kwargs else {}
+        ),
     )
 
 
@@ -87,7 +89,8 @@ def test_bounded_queue_failed_sink_and_close_never_raise():
         assert release.wait(5)
         return False
 
-    recorder = _recorder(slow, queue_size=1)
+    # Room for two 15-byte bodies: the one being converted and one behind it.
+    recorder = _recorder(slow, max_queued_bytes=30)
     observation = {
         "request_json": b'{"messages":[]}',
         "response_json": None,
@@ -96,13 +99,54 @@ def test_bounded_queue_failed_sink_and_close_never_raise():
     assert recorder.submit(observation) and entered.wait(3)
     assert recorder.submit(observation)
     assert not recorder.submit(observation)
-    assert not recorder.close(0)
+    assert not recorder.close(float("nan"))
     release.set()
     assert recorder.close(5)
     assert recorder.dropped == 3
     assert recorder.sink_rejections == 2
     assert not recorder.submit(observation)
-    assert not recorder.close(float("nan"))
+
+
+def test_a_burst_is_queued_whole_and_a_close_waits_for_all_of_it():
+    """A judge panel's calls can land together; none is dropped while bytes allow."""
+    release = threading.Event()
+    rows = []
+
+    def sink(record, _when):
+        release.wait(5)
+        rows.append(record)
+        return True
+
+    recorder = _recorder(sink)
+    observation = {
+        "request_json": b'{"model":"m","messages":[{"role":"user","content":"q"}]}',
+        "response_json": b'{"id":"g","choices":[],"usage":{"cost":0.001}}',
+        "timestamp": datetime.now(UTC),
+    }
+    accepted = sum(recorder.submit(observation) for _ in range(300))
+    release.set()
+    assert accepted == 300 and recorder.close() and len(rows) == 300
+    assert recorder.dropped == 0 and recorder.pending == 0
+
+
+def test_a_bounded_close_that_gives_up_counts_every_queued_observation():
+    entered, release = threading.Event(), threading.Event()
+
+    def stuck(_record, _when):
+        entered.set()
+        release.wait(5)
+        return True
+
+    recorder = _recorder(stuck)
+    observation = {"request_json": b'{"messages":[]}', "timestamp": datetime.now(UTC)}
+    for _ in range(10):
+        assert recorder.submit(observation)
+    assert entered.wait(3)
+    assert not recorder.close(0.1)
+    # The one being converted is still written; the nine behind it are counted lost.
+    assert recorder.dropped == 9 and recorder.pending == 0
+    release.set()
+    assert recorder.close() and recorder.dropped == 9
 
 
 def test_malformed_body_and_invalid_timestamp_are_dropped():
