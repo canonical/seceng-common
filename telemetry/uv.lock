@@ -561,6 +561,10 @@ relay = [
 s3 = [
     { name = "boto3" },
 ]
+sentry = [
+    { name = "sentry-sdk", version = "1.45.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
+    { name = "sentry-sdk", version = "2.77.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
+]
 temporal = [
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-common" },
@@ -592,24 +596,25 @@ dev = [
 requires-dist = [
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.35,<2" },
     { name = "httpx", marker = "extra == 'relay'", specifier = ">=0.27,<0.29" },
-    { name = "opentelemetry-api", marker = "extra == 'temporal'", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-exporter-otlp-proto-common", marker = "extra == 'temporal'", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-exporter-otlp-proto-common", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-sdk", marker = "extra == 'temporal'", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.45.2,<1.46" },
+    { name = "opentelemetry-api", marker = "extra == 'temporal'", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-exporter-otlp-proto-common", marker = "extra == 'temporal'", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-exporter-otlp-proto-common", marker = "extra == 'tracing'", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-sdk", marker = "extra == 'temporal'", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.45.2,<2" },
+    { name = "sentry-sdk", marker = "extra == 'sentry'", specifier = ">=1.45,<3" },
     { name = "temporalio", marker = "extra == 'temporal'", specifier = ">=1.8,<2" },
 ]
-provides-extras = ["relay", "s3", "tracing", "temporal"]
+provides-extras = ["relay", "s3", "sentry", "tracing", "temporal"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "boto3", specifier = ">=1.35,<2" },
     { name = "httpx", specifier = ">=0.27,<0.29" },
     { name = "mypy", specifier = ">=1.18" },
-    { name = "opentelemetry-api", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-exporter-otlp-proto-common", specifier = ">=1.45.2,<1.46" },
-    { name = "opentelemetry-sdk", specifier = ">=1.45.2,<1.46" },
+    { name = "opentelemetry-api", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-exporter-otlp-proto-common", specifier = ">=1.45.2,<2" },
+    { name = "opentelemetry-sdk", specifier = ">=1.45.2,<2" },
     { name = "pytest", specifier = ">=8.4" },
     { name = "ruff", specifier = ">=0.11" },
     { name = "sentry-sdk", marker = "python_full_version < '3.13'", specifier = ">=1.45,<2" },

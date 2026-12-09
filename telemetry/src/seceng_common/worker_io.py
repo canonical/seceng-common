@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import subprocess
+import threading
+import weakref
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -21,17 +22,15 @@ from seceng_common.trace_context import current_traceparent, valid_traceparent
 if TYPE_CHECKING:
     from opentelemetry.trace import Span, Tracer
 
-    from seceng_common.scrubber import Scrubber
-
 _active: ContextVar[Tracer | None] = ContextVar("seceng_worker_io_tracing", default=None)
+#: The step routes the VMP API serves.
 _STEP_PATH = re.compile(
     r"/api/v1/pipeline/steps/[^/]+/(?P<route>status|start|input|output|evidence|artifacts"
-    r"|artifacts/register|transcripts/index|transcript-executions/[^/]+|token-mailboxes/[^/]+(?:/ack)?)$"
+    r"|artifacts/register|transcript|token)$"
 )
 _RELAY_PATHS = {"/api/v1/models", "/api/v1/chat/completions", "/api/v1/responses"}
 _VERBS = {
     "git": {
-        "-C",
         "add",
         "apply",
         "checkout",
@@ -92,12 +91,7 @@ def _http_path(url: str) -> str | None:
     match = _STEP_PATH.fullmatch(path)
     if not match:
         return None
-    route = match["route"]
-    if route.startswith(("transcript-executions/", "token-mailboxes/")):
-        parts = route.split("/")
-        parts[1] = "{execution_id}"
-        route = "/".join(parts)
-    return f"/api/v1/pipeline/steps/{{step_uid}}/{route}"
+    return f"/api/v1/pipeline/steps/{{step_uid}}/{match['route']}"
 
 
 def _discard(_value: int) -> None:
@@ -125,42 +119,6 @@ def carry_worker_io[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
             return fn(*args, **kwargs)
 
     return call
-
-
-@contextmanager
-def recovery_spans(
-    scrubber: Scrubber,
-) -> Iterator[Callable[[dict[str, Any]], AbstractContextManager[Any]]]:
-    """Attach background I/O only when a validated journal identifies the parent."""
-    tracing = None
-    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "").strip()
-    if endpoint:
-        try:
-            from seceng_common.tracing import local_tracing
-
-            tracing, _ = local_tracing(
-                endpoint,
-                service_name="seceng-transcript-recovery",
-                scrubber=scrubber,
-                allowed_names=frozenset({"transcript.recovery"}),
-            )
-        except Exception:
-            logging.getLogger(__name__).warning("step recovery tracing unavailable")
-
-    def scope(identity: dict[str, Any]) -> AbstractContextManager[Any]:
-        if tracing is None or not identity.get("traceparent"):
-            return nullcontext()
-        return tracing.span(
-            "transcript.recovery",
-            {"vmp.step_uid": identity["step_uid"]},
-            parent_traceparent=identity["traceparent"],
-        )
-
-    try:
-        yield scope
-    finally:
-        if tracing is not None:
-            tracing.shutdown(timeout=1.0)
 
 
 @contextmanager
@@ -282,8 +240,9 @@ def command_span(
         yield _discard
         return
     fields = {"process.executable.name": binary}
-    if len(argv) > 1 and isinstance(argv[1], str) and argv[1] in _VERBS[binary]:
-        fields["vmp.command_verb"] = argv[1]
+    verb = _verb(binary, argv)
+    if verb in _VERBS[binary]:
+        fields["vmp.command_verb"] = verb
     with _span(
         tracing,
         f"exec {binary}",
@@ -296,6 +255,16 @@ def command_span(
         except subprocess.CalledProcessError as exc:
             complete(exc.returncode)
             raise
+
+
+def _verb(binary: str, argv: Sequence[str]) -> str | None:
+    """The subcommand, after git's ``-C <dir>`` and ``-c <name=value>`` options."""
+    index = 1
+    if binary == "git":
+        while index + 1 < len(argv) and argv[index] in {"-C", "-c"}:
+            index += 2
+    verb = argv[index] if len(argv) > index else None
+    return verb if isinstance(verb, str) else None
 
 
 def traced_run(argv: Sequence[str], **options: Any) -> subprocess.CompletedProcess[Any]:
@@ -342,8 +311,18 @@ def trace_httpx_client[T](client: T) -> T:
     return client
 
 
+_traced_s3: weakref.WeakSet[Any] = weakref.WeakSet()
+_s3_attempts = threading.local()
+
+
 def trace_s3_client[T](client: T, *, owned_transfers: bool = False) -> T:
-    """Instrument the instance's botocore HTTP session below the retry loop."""
+    """Trace each S3 HTTP attempt, below the retry loop, through botocore's public events.
+
+    ``before-send`` starts a client span and ``needs-retry``, which botocore emits
+    after every attempt, ends it with the status. The transfer manager sends from
+    its own threads: only a client constructed for this invocation may pass
+    ``owned_transfers``, which gives those attempts this context's parent.
+    """
     try:
         from botocore.client import BaseClient
     except ImportError:
@@ -351,20 +330,53 @@ def trace_s3_client[T](client: T, *, owned_transfers: bool = False) -> T:
 
     if not isinstance(client, BaseClient) or client.meta.service_model.service_name != "s3":
         return client
-    session = client._endpoint.http_session
-    send = session.send
-    if getattr(send, "_seceng_io", False):
+    if client in _traced_s3:
         return client
+    from opentelemetry import trace
 
-    @wraps(send)
-    def traced(request: Any) -> Any:
-        with http_span(request.method, "", s3=True) as received:
-            response = send(request)
-            received(response.status_code)
-            return response
+    owner = (_active.get(), trace.get_current_span()) if owned_transfers else None
 
-    vars(traced)["_seceng_io"] = True
-    # The transfer manager dispatches HEAD, GET and multipart PUT to its own
-    # pools. Only a client constructed for this invocation may carry its owner.
-    session.send = carry_worker_io(traced) if owned_transfers else traced
+    def started(request: Any, **_kwargs: Any) -> None:
+        tracer, parent = owner if owner is not None else (_active.get(), trace.get_current_span())
+        if tracer is None:
+            return
+        with suppress(Exception):
+            fields = {"url.path": "/{bucket}/{key}", "vmp.schema_version": SCHEMA_VERSION}
+            if request.method in {"GET", "HEAD", "POST", "PUT", "DELETE"}:
+                fields["http.request.method"] = request.method
+            span = tracer.start_span(
+                "http.request",
+                context=trace.set_span_in_context(parent),
+                kind=trace.SpanKind.CLIENT,
+                attributes=fields,
+                record_exception=False,
+                set_status_on_exception=False,
+            )
+            _attempts().append(span)
+
+    def finished(response: Any = None, caught_exception: Any = None, **_kwargs: Any) -> None:
+        stack = _attempts()
+        if not stack:
+            return
+        span = stack.pop()
+        with suppress(Exception):
+            status = getattr(response[0], "status_code", None) if response else None
+            if type(status) is int:
+                span.set_attribute("http.response.status_code", status)
+            failed = caught_exception is not None or (type(status) is int and status >= 400)
+            span.set_status(trace.StatusCode.ERROR if failed else trace.StatusCode.OK)
+        with suppress(Exception):
+            span.end()
+        log_step_debug(logging.getLogger(__name__), "Worker HTTP request finished")
+
+    client.meta.events.register("before-send.s3", started)
+    client.meta.events.register("needs-retry.s3", finished)
+    _traced_s3.add(client)
     return client
+
+
+def _attempts() -> list[Any]:
+    stack: list[Any] | None = getattr(_s3_attempts, "stack", None)
+    if stack is None:
+        stack = _s3_attempts.stack = []
+    return stack

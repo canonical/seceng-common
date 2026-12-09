@@ -10,21 +10,9 @@ from typing import Any
 from temporalio import activity
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
 
+from seceng_common.json_codec import reject_constant, unique_object
 from seceng_common.step_debug import step_debug_scope
 from seceng_common.tracing import Tracing
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate envelope key")
-        result[key] = value
-    return result
-
-
-def _reject_constant(value: str) -> None:
-    raise ValueError("invalid envelope constant")
 
 
 class StepTracingInterceptor(Interceptor):
@@ -34,6 +22,10 @@ class StepTracingInterceptor(Interceptor):
     neither Temporal history nor the original input is changed. Invalid or
     oversized envelopes pass through unchanged. The activity always runs even
     if tracing fails.
+
+    Never combine this with Temporal's own OpenTelemetry ``TracingInterceptor``:
+    that one writes ``f"{type(exc).__name__}: {exc}"`` into span status, records
+    exceptions, and adds ``temporalWorkflowID``, which names the package and CVE.
     """
 
     def __init__(self, tracing: Tracing, *, activity_types: frozenset[str]) -> None:
@@ -61,7 +53,7 @@ class _StepTracingInbound(ActivityInboundInterceptor):
                 raw = input.args[0]
                 if isinstance(raw, str) and len(raw) <= 65536 and len(raw.encode("utf-8")) <= 65536:
                     candidate = json.loads(
-                        raw, object_pairs_hook=_unique_object, parse_constant=_reject_constant
+                        raw, object_pairs_hook=unique_object, parse_constant=reject_constant
                     )
                     if isinstance(candidate, dict) and isinstance(candidate.get("step_uid"), str):
                         step_uid = str(uuid.UUID(candidate["step_uid"]))

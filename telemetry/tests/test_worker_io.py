@@ -265,3 +265,28 @@ def test_concurrent_s3_transfer_threads_keep_their_client_owner(tmp_path):
         assert [s.attributes["http.request.method"] for s in calls] == ["HEAD", "GET"]
         assert all(s.context.trace_id == step.context.trace_id for s in calls)
     assert all("private-" not in s.to_json() for s in spans)
+
+
+def test_git_verbs_are_read_past_global_options_and_vmp_step_routes_are_named():
+    from seceng_common.worker_io import _http_path, _verb
+
+    assert _verb("git", ["git", "-C", "/private/dir", "apply"]) == "apply"
+    assert _verb("git", ["git", "-c", "user.name=x", "-C", "/d", "commit"]) == "commit"
+    assert _verb("git", ["git", "-C"]) == "-C"
+    assert _verb("lxc", ["lxc", "exec"]) == "exec"
+    step = "/api/v1/pipeline/steps/2b931adf-363a-485c-a1d9-594ca016f00e/"
+    assert (
+        _http_path(f"https://vmp{step}transcript") == "/api/v1/pipeline/steps/{step_uid}/transcript"
+    )
+    assert _http_path(f"https://vmp{step}token") == "/api/v1/pipeline/steps/{step_uid}/token"
+    assert _http_path(f"https://vmp{step}transcripts/index") is None
+
+
+def test_the_one_remaining_private_httpx_hook_still_exists_in_the_pinned_version():
+    # trace_httpx_client wraps this per-attempt send; a version without it fails here first.
+    import inspect
+
+    import httpx
+
+    parameters = list(inspect.signature(httpx.Client._send_single_request).parameters)
+    assert parameters == ["self", "request"]

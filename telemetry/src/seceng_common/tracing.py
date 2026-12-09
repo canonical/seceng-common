@@ -1,7 +1,8 @@
 """Opt-in, content-free OpenTelemetry spans for a local collector.
 
-This foundation is not installed globally or wired into workers. Callers must
-use fixed names and pass only identifiers allowed by the operational schema.
+Nothing is installed globally: a worker builds its own provider with
+:func:`local_tracing`. Callers must use fixed names and pass only identifiers
+allowed by the operational schema. Only the SDK's public interfaces are used.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import threading
+from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -20,8 +22,8 @@ from opentelemetry import context, trace
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
@@ -115,6 +117,89 @@ class LocalSpanExporter(SpanExporter):
     def failed_batches(self) -> int:
         with self._lock:
             return self._failed_batches
+
+
+class BoundedSpanProcessor(SpanProcessor):
+    """Queue ended spans in a bounded queue and export them from one thread.
+
+    A span that finds the queue full, or ends after shutdown, is counted as a
+    dropped export, as is anything still queued when shutdown's budget runs out.
+    """
+
+    def __init__(
+        self,
+        exporter: SpanExporter,
+        *,
+        max_queue_size: int = 2048,
+        max_export_batch_size: int = 256,
+        schedule_delay: float = 5.0,
+        shutdown_timeout: float = 5.0,
+    ) -> None:
+        self._exporter = exporter
+        self._queue: deque[ReadableSpan] = deque()
+        self._max_queue = max_queue_size
+        self._batch = max_export_batch_size
+        self._delay = schedule_delay
+        self._shutdown_timeout = shutdown_timeout
+        self._condition = threading.Condition()
+        self._stopping = False
+        self._flushes: list[threading.Event] = []
+        self._thread = threading.Thread(target=self._run, name="telemetry-span-export", daemon=True)
+        self._thread.start()
+
+    def on_start(self, span: Span, parent_context: context.Context | None = None) -> None:
+        pass
+
+    def on_end(self, span: ReadableSpan) -> None:
+        with self._condition:
+            if self._stopping or len(self._queue) >= self._max_queue:
+                exports.observe("otlp", 0, 1)
+                return
+            self._queue.append(span)
+            if len(self._queue) >= self._batch:
+                self._condition.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                if not (self._stopping or self._flushes or len(self._queue) >= self._batch):
+                    self._condition.wait(self._delay)
+                batch = [self._queue.popleft() for _ in range(min(self._batch, len(self._queue)))]
+            if batch:
+                try:
+                    self._exporter.export(batch)
+                except Exception:
+                    exports.observe("otlp", 0, len(batch))
+            with self._condition:
+                if self._queue:
+                    continue
+                for flushed in self._flushes:
+                    flushed.set()
+                self._flushes.clear()
+                if self._stopping:
+                    return
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        flushed = threading.Event()
+        with self._condition:
+            if self._stopping:
+                return not self._queue
+            self._flushes.append(flushed)
+            self._condition.notify()
+        return flushed.wait(max(0, timeout_millis) / 1000)
+
+    def shutdown(self) -> None:
+        with self._condition:
+            self._stopping = True
+            self._condition.notify()
+        self._thread.join(self._shutdown_timeout)
+        with self._condition:
+            lost = len(self._queue)
+            self._queue.clear()
+        if lost:
+            exports.observe("otlp", 0, lost)
+        with suppress(Exception):
+            self._exporter.shutdown()
 
 
 @dataclass(frozen=True)
@@ -266,22 +351,5 @@ def local_tracing(
         shutdown_on_exit=False,
     )
     tracing = Tracing(provider, scrubber, allowed_names=allowed_names)
-    processor = BatchSpanProcessor(
-        exporter,
-        max_queue_size=2048,
-        max_export_batch_size=256,
-        schedule_delay_millis=5000,
-        export_timeout_millis=2000,
-    )
-    # The pinned SDK reports queue eviction and post-shutdown loss through this
-    # per-processor hook. Preserve its existing SDK instruments and queue policy.
-    metrics = processor._batch_processor._metrics
-    sdk_drop = metrics.drop_items
-
-    def drop_items(count: int, error_type: str = "queue_full") -> None:
-        exports.observe("otlp", 0, count)
-        sdk_drop(count, error_type)
-
-    metrics.drop_items = drop_items  # type: ignore[method-assign]
-    provider.add_span_processor(processor)
+    provider.add_span_processor(BoundedSpanProcessor(exporter))
     return tracing, exporter

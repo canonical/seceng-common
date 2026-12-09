@@ -14,7 +14,7 @@ from temporalio.runtime import (
 )
 
 from seceng_common.export_metrics import exports
-from seceng_common.operational_logging import log_field_drops
+from seceng_common.operational_logging import log_field_drops, log_message_blanks
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +60,13 @@ def attach_export_counters(runtime: Runtime) -> None:
         )
     except Exception:
         logger.warning("Log field counter could not attach to Temporal metrics")
+    try:
+        blanked = runtime.metric_meter.create_counter("vmp_log_messages_blanked_total")
+        log_message_blanks.attach(
+            runtime, lambda component, count: blanked.add(count, {"component": component})
+        )
+    except Exception:
+        logger.warning("Blanked message counter could not attach to Temporal metrics")
     try:
         sent, dropped = (
             runtime.metric_meter.create_counter(f"vmp_telemetry_export_{state}_total")

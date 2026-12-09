@@ -60,6 +60,23 @@ _PRIVATE_IDENTIFIERS = frozenset(
     }
 )
 _PUBLIC_PRODUCTS = frozenset({"ubuntu", "uct", "esm", "soss"})
+#: Value grammars: an allowed key is not enough, its value must have the key's shape.
+_INT_FIELDS = frozenset(
+    {
+        "count",
+        "size_bytes",
+        "vmp.run_number",
+        "vmp.attempt",
+        "vmp.occurrence",
+        "vmp.layer_index",
+        "llm.seq",
+    }
+)
+_NUMBER_FIELDS = frozenset({"duration_seconds"})
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,99}\Z")
+#: Every other identifier: a bounded token, never free text.
+_IDENTIFIER = re.compile(r"[A-Za-z0-9._:/+@-]{1,200}\Z")
 _OPERATIONAL_FIELDS = frozenset(
     {"error.class", "duration_seconds", "count", "size_bytes", "sha256"}
 )
@@ -78,9 +95,10 @@ def operational_attributes(
 ) -> tuple[dict[str, Any], int]:
     """Filter to bounded scalar fields, masking identifiers for private products.
 
-    A missing or unknown product is treated as private. This cannot establish
-    that a caller put the right kind of value under an allowed field; producers
-    still need the plan's field and fixed-message checks.
+    A missing or unknown product is treated as private. Each allowed key has a
+    value grammar (integers, a finite number, a sha256 digest, an exception class,
+    a UUID, an enum or a bounded identifier token), so text under an allowed key
+    is dropped and counted rather than exported.
     """
     if type(limit) is not int or limit <= 0:
         raise ValueError("invalid attribute limit")
@@ -114,6 +132,9 @@ def operational_attributes(
         ):
             dropped += 1
             continue
+        if value is not None and not _shaped(key, value):
+            dropped += 1
+            continue
         if isinstance(value, str):
             if key in _UUID_FIELDS:
                 try:
@@ -130,13 +151,25 @@ def operational_attributes(
             # prefix of a registered secret.
             text = scrubber.text(value).encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
             result[key] = text
-        elif (
-            value is None
-            or type(value) is bool
-            or (type(value) is int and -(2**63) <= value < 2**63)
-            or (type(value) is float and math.isfinite(value))
-        ):
-            result[key] = value
         else:
-            dropped += 1
+            result[key] = value
     return result, dropped
+
+
+def _shaped(key: str, value: Any) -> bool:
+    """Whether a non-null value has the shape its key allows."""
+    if key in _INT_FIELDS:
+        return type(value) is int and -(2**63) <= value < 2**63
+    if key in _NUMBER_FIELDS:
+        return (type(value) is int and -(2**63) <= value < 2**63) or (
+            type(value) is float and math.isfinite(value)
+        )
+    if not isinstance(value, str):
+        return False
+    if key == "sha256":
+        return bool(_DIGEST.fullmatch(value))
+    if key == "error.class":
+        return bool(_ERROR_CLASS.fullmatch(value))
+    if key in _UUID_FIELDS or key in _ENUM_FIELDS or key in {"otel.trace_id", "span_id"}:
+        return True  # Checked against their own formats above and below.
+    return bool(_IDENTIFIER.fullmatch(value))

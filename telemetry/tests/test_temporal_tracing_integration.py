@@ -53,6 +53,8 @@ class TracedWorkflow:
 def test_real_temporal_history_is_unchanged(synchronous):
     cli = os.environ.get("SECENG_TEMPORAL_CLI")
     if not cli:
+        if os.environ.get("CI"):
+            pytest.fail("CI must set SECENG_TEMPORAL_CLI to a local Temporal CLI")
         pytest.skip("set SECENG_TEMPORAL_CLI to a local Temporal CLI")
 
     async def run():

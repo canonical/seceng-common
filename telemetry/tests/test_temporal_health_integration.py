@@ -27,6 +27,8 @@ class HealthWorkflow:
 def test_real_worker_counts_activities_without_changing_results(synchronous):
     cli = os.environ.get("SECENG_TEMPORAL_CLI")
     if not cli:
+        if os.environ.get("CI"):
+            pytest.fail("CI must set SECENG_TEMPORAL_CLI to a local Temporal CLI")
         pytest.skip("set SECENG_TEMPORAL_CLI to a local Temporal CLI")
     tracker = ActivityTracker()
 

@@ -32,5 +32,20 @@ jobs:
       - run: uv run --frozen ruff check --select G .
       - run: uv run --frozen ruff check --select G ../charmlib/src/charmlibs/seceng
       - run: uv run --frozen ruff format --check .
-      - run: uv run --frozen mypy src
+      - run: uv run --frozen mypy --strict src
+      # The Temporal integration tests run a local dev server; in CI they fail, not skip, without it.
+      - name: Install the Temporal CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/temporal.tar.gz" \
+            https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_linux_amd64.tar.gz
+          echo "83393382bc386e64e6b18fd62e2f145662e38a130b075c9c71c4ff65eacf7894  $RUNNER_TEMP/temporal.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/temporal.tar.gz" -C "$RUNNER_TEMP" temporal
+          echo "SECENG_TEMPORAL_CLI=$RUNNER_TEMP/temporal" >> "$GITHUB_ENV"
       - run: uv run --frozen pytest
+      # The OpenTelemetry pin allows any 1.x: also test the newest one.
+      - name: Test against the newest OpenTelemetry 1.x
+        if: matrix.python == '3.12'
+        run: |
+          uv pip install --upgrade "opentelemetry-api<2" "opentelemetry-sdk<2" \
+            "opentelemetry-exporter-otlp-proto-common<2" "opentelemetry-proto<2"
+          uv run --no-sync pytest

@@ -90,9 +90,9 @@ def test_invalid_large_numbers_and_unicode_cannot_break_formatting():
     record = logging.LogRecord("worker", logging.INFO, "", 0, "safe", (), None)
     record.__dict__.update({"count": 2**10000, "worker.name": "bad\ud800unicode"})
     output = json.loads(formatter.format(record))
-    assert "count" not in output
-    assert output["worker.name"] == "bad?unicode"
-    assert formatter.dropped_fields == 1
+    # Neither fits its key's grammar, so both are dropped and counted.
+    assert "count" not in output and "worker.name" not in output
+    assert formatter.dropped_fields == 2
 
 
 def test_fixed_log_uses_only_valid_active_span_ids():
@@ -190,6 +190,193 @@ def test_temporal_adapters_keep_registered_messages_fixed():
         assert activity.logger.activity_info_on_message is False
         logging.getLogger("temporalio.workflow").info("Gate opened")
         assert json.loads(stream.getvalue())["logger"] == "temporalio.workflow"
+    finally:
+        handler.close()
+        root.handlers = saved[0]
+        root.setLevel(saved[1])
+        workflow.logger.workflow_info_on_message = True
+        activity.logger.activity_info_on_message = True
+        workflow.logger.workflow_info_on_extra = True
+        activity.logger.activity_info_on_extra = True
+
+
+def test_allowed_keys_still_refuse_values_of_the_wrong_shape():
+    formatter = OperationalFormatter(Scrubber(), {"step finished"}, {"worker"})
+    record = logging.LogRecord("worker", logging.INFO, "", 0, "step finished", (), None)
+    bad = {
+        "count": "PROMPT: ignore previous instructions",
+        "sha256": "diff --git a/x",
+        "error.class": "secret customer ppa",
+        "vmp.stage": "private stage content",
+        "duration_seconds": "content",
+        "vmp.attempt": True,
+    }
+    record.__dict__.update(bad)
+    output = json.loads(formatter.format(record))
+    assert not set(bad) & set(output) and formatter.dropped_fields == len(bad)
+    good = {
+        "count": 3,
+        "sha256": "a" * 64,
+        "error.class": "TimeoutError",
+        "vmp.stage": "patch_review",
+        "duration_seconds": 1.5,
+        "vmp.attempt": 2,
+    }
+    record = logging.LogRecord("worker", logging.INFO, "", 0, "step finished", (), None)
+    record.__dict__.update(good)
+    output = json.loads(formatter.format(record))
+    assert {key: output[key] for key in good} == good
+
+
+def _installed(stream):
+    from seceng_common.operational_logging import install_operational_logging
+
+    return install_operational_logging(
+        Scrubber(), messages=set(), logger_names=set(), stream=stream, lines_per_second=100
+    )
+
+
+def test_warnings_and_uncaught_exceptions_reach_the_handler_without_content(capsys):
+    import threading
+    import warnings
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    before = (warnings.showwarning, sys.excepthook, threading.excepthook, sys.unraisablehook)
+    stream = io.StringIO()
+    handler = _installed(stream)
+    try:
+        warnings.warn("private-patch-text in warning", UserWarning, stacklevel=1)
+        thread = threading.Thread(
+            target=lambda: (_ for _ in ()).throw(ValueError("private-prompt"))
+        )
+        thread.start()
+        thread.join()
+        try:
+            raise KeyError("private-key")
+        except KeyError:
+            sys.excepthook(*sys.exc_info())
+        sys.unraisablehook(
+            type(
+                "U",
+                (),
+                {
+                    "exc_type": OSError,
+                    "exc_value": OSError("private"),
+                    "exc_traceback": None,
+                    "err_msg": "private",
+                    "object": None,
+                },
+            )()
+        )
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert [(r["message"], r.get("error.class")) for r in records] == [
+            ("Python warning", "UserWarning"),
+            ("Unhandled thread exception", "ValueError"),
+            ("Unhandled exception", "KeyError"),
+            ("Unraisable exception", "OSError"),
+        ]
+        assert "private" not in stream.getvalue()
+        captured = capsys.readouterr()
+        assert "private" not in captured.err + captured.out
+    finally:
+        handler.close()
+        root.handlers = saved[0]
+        root.setLevel(saved[1])
+    assert (
+        warnings.showwarning,
+        sys.excepthook,
+        threading.excepthook,
+        sys.unraisablehook,
+    ) == before
+
+
+def test_a_logger_that_bypasses_the_handler_is_counted_once_installed():
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    access = logging.getLogger("fixture.access")
+    access.addHandler(logging.StreamHandler(io.StringIO()))
+    access.propagate = False
+    stream = io.StringIO()
+    handler = _installed(stream)
+    try:
+        (record,) = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert record["message"] == "Loggers bypass the operational handler"
+        assert record["count"] >= 1
+    finally:
+        handler.close()
+        access.handlers.clear()
+        access.propagate = True
+        root.handlers = saved[0]
+        root.setLevel(saved[1])
+
+
+def test_reinstalling_closes_the_replaced_handlers_summary_thread():
+    import threading
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    handlers = []
+    try:
+        handlers.append(_installed(io.StringIO()))
+        before = sum(t.name == "operational-log-rate" for t in threading.enumerate())
+        for _ in range(2):
+            handlers.append(_installed(io.StringIO()))
+        handlers[-2]._thread.join(2)
+        after = sum(
+            t.name == "operational-log-rate" and t.is_alive() for t in threading.enumerate()
+        )
+        assert after == before
+    finally:
+        for handler in handlers:
+            handler.close()
+        root.handlers = saved[0]
+        root.setLevel(saved[1])
+
+
+def test_temporal_records_drop_no_fields_and_sdk_loggers_keep_their_names():
+    from temporalio import activity, workflow
+
+    from seceng_common.operational_logging import log_field_drops
+
+    flags = {
+        (adapter, name): getattr(adapter, name)
+        for adapter, prefix in ((workflow.logger, "workflow"), (activity.logger, "activity"))
+        for name in (f"{prefix}_info_on_message", f"{prefix}_info_on_extra")
+    }
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    stream = io.StringIO()
+    handler = _installed(stream)
+    try:
+        assert all(getattr(adapter, name) is False for adapter, name in flags)
+        before = log_field_drops.count("worker")
+        logging.getLogger("temporalio.worker._activity").warning("Completing activity as failed")
+        assert log_field_drops.count("worker") == before
+        (record,) = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert (record["logger"], record["message"]) == (
+            "temporalio.worker._activity",
+            "Completing activity as failed",
+        )
+    finally:
+        handler.close()
+        root.handlers = saved[0]
+        root.setLevel(saved[1])
+        for (adapter, name), value in flags.items():
+            setattr(adapter, name, value)
+
+
+def test_blanked_messages_are_counted_per_component():
+    from seceng_common.operational_logging import log_message_blanks
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    handler = _installed(io.StringIO())
+    try:
+        before = log_message_blanks.count("worker") or 0
+        logging.getLogger("worker").info("private %s", "prompt")
+        logging.getLogger("worker").info("never registered")
+        assert log_message_blanks.count("worker") == before + 2
     finally:
         handler.close()
         root.handlers = saved[0]

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
+import logging
 import math
 import os
 import re
+import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,9 +20,47 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Tracer
 
     from seceng_common.scrubber import Scrubber
+    from seceng_common.tracing import Tracing
 
 
 model_call_parent = current_traceparent
+logger = logging.getLogger(__name__)
+_providers: dict[str, Tracing] = {}
+_providers_lock = threading.Lock()
+
+
+def _shared_tracing(endpoint: str, scrubber: Scrubber) -> Tracing:
+    """One exporter per collector endpoint for the process, flushed at exit."""
+    from seceng_common.tracing import local_tracing
+
+    with _providers_lock:
+        tracing = _providers.get(endpoint)
+        if tracing is None:
+            tracing, _ = local_tracing(
+                endpoint,
+                service_name="seceng-model-calls",
+                scrubber=scrubber,
+                allowed_names=frozenset({"gen_ai.client"}),
+            )
+            if not _providers:
+                atexit.register(_shutdown_providers)
+            _providers[endpoint] = tracing
+        return tracing
+
+
+def flush_model_call_spans(timeout: float = 1.0) -> bool:
+    """Export queued model-call spans now; they are otherwise sent every few seconds."""
+    with _providers_lock:
+        providers = list(_providers.values())
+    return all(t.force_flush(timeout_millis=round(timeout * 1000)) for t in providers)
+
+
+def _shutdown_providers() -> None:
+    with _providers_lock:
+        providers = list(_providers.values())
+        _providers.clear()
+    for tracing in providers:
+        tracing.shutdown(timeout=1.0)
 
 
 def model_response_failed(response: dict[str, Any] | None) -> bool:
@@ -115,25 +156,25 @@ class RecordedModelCalls:
         self.calls.append(_Call(parent, start_ns, end_ns, bool(record.get("error_class")), attrs))
 
     def export(self, scrubber: Scrubber) -> None:
+        """Send the calls' spans; a span that cannot be queued is counted as dropped.
+
+        Without the worker's tracer, one exporter per endpoint is shared for the
+        process, so finishing a transcript never waits on a provider shutdown.
+        """
         if not self.calls:
             return
-        from seceng_common.tracing import local_tracing
+        from seceng_common.export_metrics import exports
         from seceng_common.worker_io import current_worker_tracer
 
-        tracer = current_worker_tracer()
-        if tracer is not None:
-            self.send(tracer)
-            return
-        tracing, _ = local_tracing(
-            self.endpoint,
-            service_name="seceng-model-calls",
-            scrubber=scrubber,
-            allowed_names=frozenset({"gen_ai.client"}),
-        )
         try:
-            tracing.export_model_calls(self)
-        finally:
-            tracing.shutdown(timeout=1.0)
+            tracer = current_worker_tracer()
+            if tracer is not None:
+                self.send(tracer)
+            else:
+                _shared_tracing(self.endpoint, scrubber).export_model_calls(self)
+        except Exception:
+            exports.observe("otlp", 0, len(self.calls))
+            logger.warning("Model call spans could not be exported")
 
     def send(self, tracer: Tracer) -> None:
         from opentelemetry import context, trace

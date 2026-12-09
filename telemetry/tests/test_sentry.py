@@ -143,3 +143,33 @@ def test_privacy_options_are_accepted_by_the_installed_sentry_sdk():
             raise RuntimeError("private message")
         except RuntimeError:
             sentry_sdk.capture_exception()
+
+
+def test_own_in_app_frames_are_kept_and_tags_fit_sentrys_limit():
+    from datetime import UTC, datetime
+
+    redactor = SentryRedactor(Scrubber(), allowed_frames=set(), in_app_packages=["fixture_worker"])
+    event = {
+        "timestamp": datetime(2026, 12, 9, tzinfo=UTC),
+        "tags": {"vmp.stage": "s" * 150, "worker.version": "v" * 201},
+        "exception": {
+            "values": [
+                {
+                    "type": "ValueError",
+                    "stacktrace": {
+                        "frames": [
+                            {"module": "fixture_worker.steps", "function": "run", "in_app": True},
+                            {"module": "fixture_worker_other", "function": "run", "in_app": True},
+                            {"module": "fixture_worker.steps", "function": "lib", "in_app": False},
+                            {"module": "httpx._client", "function": "send", "in_app": True},
+                        ]
+                    },
+                }
+            ]
+        },
+    }
+    result = redactor.before_send(event, {})
+    frames = result["exception"]["values"][0]["stacktrace"]["frames"]
+    assert frames == [{"module": "fixture_worker.steps", "function": "run", "in_app": True}]
+    assert result["timestamp"] == "2026-12-09T00:00:00+00:00"
+    assert all(len(value) <= 200 for value in result["tags"].values())

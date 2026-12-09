@@ -293,6 +293,10 @@ def test_recorded_model_calls_send_only_versioned_operational_attributes(
             == 2
         )
         assert writer.finish("failure")
+        # Standalone exports share one provider per endpoint and send in the background.
+        from seceng_common.genai import flush_model_call_spans
+
+        assert flush_model_call_spans(5.0)
 
     resources = [
         resource
@@ -331,3 +335,40 @@ def test_recorded_model_calls_send_only_versioned_operational_attributes(
     ]
     assert all(not span.events and not span.status.message for span in spans)
     assert not any(b"fixture-private" in body for body in bodies)
+
+
+def test_the_bounded_processor_counts_spans_it_cannot_queue_or_send():
+    from seceng_common.export_metrics import exports
+    from seceng_common.tracing import BoundedSpanProcessor
+
+    class Slow(InMemorySpanExporter):
+        pass
+
+    def lost():
+        return (exports.snapshot().get("otlp") or [0, 0])[1]
+
+    exporter = Slow()
+    processor = BoundedSpanProcessor(exporter, max_queue_size=2, schedule_delay=60)
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(processor)
+    tracer = provider.get_tracer("fixture")
+    before = lost()
+    for _ in range(3):
+        tracer.start_span("fixture").end()
+    assert lost() == before + 1
+    assert processor.force_flush(5000) and len(exporter.get_finished_spans()) == 2
+    provider.shutdown()
+    tracer.start_span("late").end()
+    assert lost() == before + 2
+
+
+def test_model_call_export_failure_is_counted(monkeypatch, tmp_path):
+    from seceng_common.export_metrics import exports
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://192.0.2.1:4318/v1/traces")
+    before = (exports.snapshot().get("otlp") or [0, 0])[1]
+    parent = "00-11111111111111111111111111111111-2222222222222222-01"
+    writer = TranscriptWriter(tmp_path / "t.gz", Scrubber(), {}, {}, traceparent=parent)
+    writer.emit("llm_call", {"conversation": "c", "messages": [], "latency_seconds": 0.1})
+    assert writer.finish("success")
+    assert (exports.snapshot().get("otlp") or [0, 0])[1] == before + 1

@@ -4,29 +4,44 @@ from __future__ import annotations
 
 import contextlib
 import re
+from collections.abc import Iterable
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from seceng_common.schema import operational_attributes
 from seceng_common.scrubber import Scrubber
 
+if TYPE_CHECKING:
+    from sentry_sdk.types import Event
+
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,199}\Z")
 _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,199}\Z")
 _EVENT_ID = re.compile(r"[0-9a-fA-F]{32}\Z")
+#: Sentry refuses a tag value longer than this.
+_TAG_LIMIT = 200
 
 
 class SentryRedactor:
     """Rebuild exception events from explicitly approved content-free fields.
 
-    Frame names are included only when explicitly registered by the service;
-    exception messages, frame locals/source, breadcrumbs, requests and arbitrary
-    contexts are never copied. The caller must register all live secret values
-    with the scrubber before they can occur in an event.
+    A frame keeps its module, function and line when it is registered in
+    ``allowed_frames``, or when Sentry marks it ``in_app`` and its module is in one
+    of ``in_app_packages`` (the service's own package). Exception messages, frame
+    locals and source, file names, breadcrumbs, requests and arbitrary contexts
+    are never copied. The caller must register all live secret values with the
+    scrubber before they can occur in an event.
     """
 
-    def __init__(self, scrubber: Scrubber, *, allowed_frames: set[tuple[str, str]]) -> None:
+    def __init__(
+        self,
+        scrubber: Scrubber,
+        *,
+        allowed_frames: set[tuple[str, str]],
+        in_app_packages: Iterable[str] = (),
+    ) -> None:
         self._scrubber = scrubber
         self._frames = frozenset(allowed_frames)
+        self._packages = tuple(p for p in in_app_packages if _NAME.fullmatch(p))
 
     def before_send(self, event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any] | None:
         """Return a minimal event, or drop it on malformed data or scrub failure."""
@@ -56,7 +71,7 @@ class SentryRedactor:
                     module, function = frame.get("module"), frame.get("function")
                     if not isinstance(module, str) or not isinstance(function, str):
                         continue
-                    if (module, function) not in self._frames:
+                    if (module, function) not in self._frames and not self._own(frame, module):
                         continue
                     if not _NAME.fullmatch(module) or not _NAME.fullmatch(function):
                         continue
@@ -89,15 +104,23 @@ class SentryRedactor:
         if isinstance(release, str) and _VERSION.fullmatch(release):
             result["release"] = self._scrubber.text(release)
         timestamp = event.get("timestamp")
-        if isinstance(timestamp, str):
+        # A global processor runs before the client serialises the timestamp.
+        if isinstance(timestamp, datetime) and timestamp.utcoffset() is not None:
+            result["timestamp"] = timestamp.isoformat()
+        elif isinstance(timestamp, str):
             with contextlib.suppress(ValueError):
                 result["timestamp"] = datetime.fromisoformat(
                     timestamp.replace("Z", "+00:00")
                 ).isoformat()
         tags = event.get("tags")
         if isinstance(tags, dict):
-            result["tags"], _ = operational_attributes(tags, self._scrubber)
+            result["tags"], _ = operational_attributes(tags, self._scrubber, limit=_TAG_LIMIT)
         return result
+
+    def _own(self, frame: dict[str, Any], module: str) -> bool:
+        return frame.get("in_app") is True and any(
+            module == package or module.startswith(f"{package}.") for package in self._packages
+        )
 
     def sdk_options(self) -> dict[str, Any]:
         """Options for services that initialize their own Sentry client."""
@@ -112,12 +135,17 @@ class SentryRedactor:
         }
 
     def install_global_processor(self) -> None:
-        """Install before temporal-lib-py creates its Sentry client."""
+        """Install before temporal-lib-py creates its Sentry client.
+
+        A global processor runs before the client adds ``release``,
+        ``environment``, ``server_name`` and ``sdk`` from its own options, so those
+        come from configuration, not from the event. Prefer :meth:`sdk_options`'
+        ``before_send`` where the service creates the client itself.
+        """
         from sentry_sdk.scope import add_global_event_processor
-        from sentry_sdk.types import Event
 
         def processor(event: Event, hint: dict[str, Any]) -> Event | None:
             result = self.before_send(dict(event), hint)
-            return cast(Event, result) if result is not None else None
+            return cast("Event", result) if result is not None else None
 
         add_global_event_processor(processor)
