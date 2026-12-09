@@ -21,10 +21,14 @@ HTTPS_PROXY=http://proxy:3128
 @pytest.fixture
 def service(tmp_path: pathlib.Path, writable_root: None) -> RecordingService:
     root = tmp_path / 'opt'
-    binary = root / 'venvs' / '1.0' / 'bin' / 'seceng-relay'
-    binary.parent.mkdir(parents=True)
-    binary.write_text('#!/bin/sh\n')
-    binary.chmod(0o755)
+    for version in ('1.0', '0.9'):
+        binary = root / 'venvs' / version / 'bin' / 'seceng-relay'
+        binary.parent.mkdir(parents=True)
+        binary.write_text('#!/bin/sh\n')
+        binary.chmod(0o755)
+    marker = root / 'venvs' / '1.0' / 'lib' / 'python3.12' / 'site-packages' / 'seceng_common' / 'relay' / 'fs.py'
+    marker.parent.mkdir(parents=True)
+    marker.write_text('')
     units = tmp_path / 'units'
     units.mkdir()
     (root / 'agent.env').write_text(_AGENT_ENV)
@@ -126,3 +130,18 @@ def test_a_release_without_the_service_or_a_foreign_unit_is_refused(
     with pytest.raises(ValueError, match='already in use'):
         service.configure(enabled=True, version='1.0', agent_env=agent_env)
     assert calls == []
+
+
+def test_an_older_release_keeps_its_relay_on_root_which_it_requires(
+    service: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A charm upgraded before its worker release must not start a relay that refuses root."""
+    _user_exists(monkeypatch, False)
+    calls = fake_subprocess(lambda argv: 1 if 'is-active' in argv else 0)
+    service.configure(enabled=True, version='0.9', agent_env=service.root / 'agent.env')
+    unit = service.definition.read_text()
+    assert 'User=' not in unit and 'Group=' not in unit
+    assert 'NoNewPrivileges=yes' in unit and 'MemoryMax=2G' in unit
+    assert not any(call.argv[0] == '/usr/sbin/useradd' for call in calls)
+    assert relay.runs_unprivileged(service.root / 'venvs' / '1.0')
+    assert not relay.runs_unprivileged(service.root / 'venvs' / '0.9')

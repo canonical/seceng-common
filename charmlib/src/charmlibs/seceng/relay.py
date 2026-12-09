@@ -65,12 +65,23 @@ def _ensure_user() -> None:
         )
 
 
+def runs_unprivileged(venv: Path) -> bool:
+    """Whether a release's relay accepts the root worker while running as its own user.
+
+    The charm and the worker release upgrade independently, and an older relay
+    refuses any control peer but its own user, so it keeps running as root.
+    Releases that accept one ship ``seceng_common/relay/fs.py``.
+    """
+    return any(venv.glob('lib/python3*/site-packages/seceng_common/relay/fs.py'))
+
+
 class RecordingService:
     """Install one host service from the active worker's wheelhouse, across credential rotations.
 
-    The service runs as its own system user with a hardened unit and bounded
-    memory and tasks. Its listener sockets stay in the host ``/tmp``, where the
-    LXD daemon dials them, so the unit keeps the host ``/tmp`` writable.
+    The service runs as its own system user, if the release's relay supports
+    it, with a hardened unit and bounded memory and tasks. Its listener sockets
+    stay in the host ``/tmp``, where the LXD daemon dials them, so the unit keeps
+    the host ``/tmp`` writable.
     """
 
     def __init__(self, root: Path, application: str, unit_dir: Path) -> None:
@@ -111,6 +122,8 @@ class RecordingService:
             raise ValueError('worker release does not provide the recording service')
         lines = [line for line in agent_env.read_text().splitlines() if line.partition('=')[0] in _PASSTHROUGH]
         data = '\n'.join(lines) + '\n'
+        unprivileged = runs_unprivileged(self.root / 'venvs' / version)
+        identity = f'User={USER}\nGroup={USER}\n' if unprivileged else ''
         unit = (
             _MARKER
             + f'''[Unit]
@@ -118,9 +131,7 @@ Description=Host model recording service
 After=network-online.target
 [Service]
 Type=simple
-User={USER}
-Group={USER}
-LogNamespace={self.application}
+{identity}LogNamespace={self.application}
 UMask=0077
 RuntimeDirectory=seceng-relay
 RuntimeDirectoryMode=0700
@@ -168,7 +179,8 @@ WantedBy=multi-user.target
         digest = hashlib.sha256((unit + data).encode()).hexdigest()
         if old == unit and self.applied.exists() and self.applied.read_text() == digest and self.service.is_active():
             return
-        _ensure_user()
+        if unprivileged:
+            _ensure_user()
         with utils.open_file_secure(self.environment, mode=0o600) as stream:
             stream.write(data)
         with utils.open_file_secure(self.definition, mode=0o644) as stream:
