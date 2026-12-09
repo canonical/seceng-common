@@ -1,4 +1,4 @@
-"""Tests for the local shared-scrubber prototype."""
+"""The shared scrubber redacts credentials and personal data in bounded time."""
 
 import json
 import random
@@ -279,3 +279,106 @@ def test_scoped_secrets_are_temporary_and_follow_parent_updates():
         scoped.text("fixture-old fixture-new fixture-later") == f"{REDACTED} {REDACTED} {REDACTED}"
     )
     assert parent.text("fixture-new") == "fixture-new"
+
+
+def test_every_pattern_scrubs_hostile_input_at_the_string_cap_in_linear_time():
+    # Each shape once drove a pattern quadratic (eyJ- 45 minutes at 4 MiB) or is
+    # the longest unbroken input a pattern can scan from many starts.
+    import time
+
+    from seceng_common.scrubber import Scrubber
+
+    # 1 MiB keeps CI quick; the shapes were also timed at the 4 MiB cap (about 2 s each).
+    size = 1 << 20
+    scrubber = Scrubber(["fixture-secret"])
+    for unit in (
+        "eyJ-",
+        "eyJaaaa.",
+        "Bearer ",
+        "sk-",
+        "ghp_-",
+        'authorization:"\\',
+        'token="\\',
+        "token aaaaaaaa",
+        "-----BEGIN PRIVATE KEY-----",
+        "a://b@",
+        "fixture-secre",
+    ):
+        text = (unit * (size // len(unit) + 1))[:size]
+        started = time.perf_counter()
+        scrubber.text(text)
+        assert time.perf_counter() - started < 5, unit
+
+
+def test_credential_names_in_lists_and_joined_keys_are_redacted():
+    from seceng_common.scrubber import REDACTED, Scrubber
+
+    cleaned = Scrubber().value(
+        {
+            "headers": [["X-Api-Key", "fixture-key"], ("Authorization", "OAuth fixture-oauth")],
+            "accesstoken": "fixture-a",
+            "clientsecret": "fixture-b",
+            "secretkey": "fixture-c",
+            "apitoken": "fixture-d",
+            "auth": "fixture-e",
+            "author": "kept",
+            "pairs": [["model", "kept-model"], ["Accept", "kept-accept"]],
+            "messages": ["about the api-token", "kept-reply"],
+        }
+    )
+    assert "fixture" not in str(cleaned)
+    assert cleaned["headers"] == [["X-Api-Key", REDACTED], ["Authorization", REDACTED]]
+    assert cleaned["author"] == "kept"
+    assert cleaned["pairs"] == [["model", "kept-model"], ["Accept", "kept-accept"]]
+    assert cleaned["messages"] == ["about the api-token", "kept-reply"]
+
+
+def test_launchpad_plaintext_signature_is_redacted():
+    from seceng_common.scrubber import Scrubber
+
+    header = (
+        'OAuth realm="https://api.launchpad.net/", oauth_signature_method="PLAINTEXT", '
+        'oauth_signature="&S3cr3t-fixture", oauth_signature=&S3cr3t-fixture2, '
+        "?oauth_signature=%26S3cr3t-fixture3&next=kept"
+    )
+    cleaned = Scrubber().text(header)
+    assert "S3cr3t" not in cleaned and 'oauth_signature_method="PLAINTEXT"' in cleaned
+    assert cleaned.endswith("&next=kept")
+
+
+def test_overlapping_and_base64_encoded_live_secrets_leave_nothing_behind():
+    import base64
+
+    from seceng_common.scrubber import REDACTED, Scrubber
+
+    scrubber = Scrubber(["abcXYZ", "XYZdef"])
+    assert scrubber.text("pre abcXYZdef post") == f"pre {REDACTED} post"
+    secret = "fixture-live-secret-value"
+    scrubber = Scrubber([secret])
+    for prefix in (b"", b"u", b"us"):
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            encoded = encode(prefix + secret.encode() + b"!tail").decode()
+            cleaned = scrubber.text(f"Basic {encoded}x")
+            assert REDACTED in cleaned and encoded not in cleaned, (prefix, encode)
+            assert scrubber.text(f"value={encoded}") != f"value={encoded}"
+
+
+def test_number_subclasses_are_normalised_to_their_plain_type():
+    import enum
+    import json
+    from http import HTTPStatus
+
+    from seceng_common import json_codec
+    from seceng_common.scrubber import Scrubber
+
+    class Ratio(float):
+        pass
+
+    class Level(enum.IntEnum):
+        HIGH = 3
+
+    cleaned = Scrubber().value(
+        {"status_code": HTTPStatus.OK, "ratio": Ratio(0.5), "level": Level.HIGH}
+    )
+    assert [type(value) for value in cleaned.values()] == [int, float, int]
+    assert json.loads(json_codec.dumps(cleaned)) == {"status_code": 200, "ratio": 0.5, "level": 3}

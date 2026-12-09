@@ -1,9 +1,14 @@
-"""Local prototype for the shared secret scrubber."""
+"""The shared secret scrubber: registered secrets first, then credential shapes.
+
+Every pattern runs in time linear in its input, so a hostile string cannot stall
+a step that scrubs it (a test times each one at the 4 MiB string cap).
+"""
 
 from __future__ import annotations
 
+import base64
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from threading import RLock
 from typing import Any
@@ -11,9 +16,10 @@ from urllib.parse import quote, quote_plus
 
 REDACTED = "[redacted]"
 _SENSITIVE_KEY = re.compile(
-    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|"
-    r"authorization|password|passwd|secret|credential|token|dsn|cookie|set[_-]?cookie|"
-    r"session[_-]?id)(?:$|[_-])"
+    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|"
+    r"(?:access|refresh|id|auth|api|bearer|session|client)[_-]?token|client[_-]?secret|"
+    r"authorization|auth|signature|password|passwd|secret|credential|token|dsn|cookie|"
+    r"set[_-]?cookie|session[_-]?id)(?:$|[_-])"
 )
 _PEM = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
@@ -31,13 +37,16 @@ _COOKIE_HEADER = re.compile(
 )
 _AUTH = re.compile(r"(?i)\b(bearer|basic|digest)(\s+)([\"']?)([^\s,;\"']+)")
 _QUOTED_ASSIGNMENT = re.compile(
-    r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|password|passwd|secret|credential|token|dsn)"
+    r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|oauth_signature|password|passwd|secret|"
+    r"credential|token|dsn)"
     r"([\"']?\s*[=:]\s*)([\"'])(?:\\.|(?!\3)[^\\])*\3"
 )
 _ASSIGNMENT = re.compile(
-    r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|authorization|password|passwd|secret|credential|"
-    r"token|dsn)([\"']?\s*[=:]\s*[\"']?)([^\s,;\"'&}]+)"
+    r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|oauth_signature|authorization|password|passwd|"
+    r"secret|credential|token|dsn)([\"']?\s*[=:]\s*[\"']?)([^\s,;\"'&}]+)"
 )
+#: Launchpad's PLAINTEXT signature is "&" followed by the token secret.
+_OAUTH_SIGNATURE = re.compile(r"(?i)(oauth_signature[\"']?\s*[=:]\s*)(&[^\s,;\"'}]*)")
 _SPACED_SECRET = re.compile(
     r"(?i)(api[_-]?key|access[_-]?key|private[_-]?key|password|passwd|secret|credential|token|dsn)(\s+)"
     r"(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,}"
@@ -46,8 +55,12 @@ _URL_USERINFO_TAIL = re.compile(r"://[^/@\s]+@")
 _TOKEN_SHAPE = re.compile(
     r"\b(?:sk-or-v1-[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]+|"
     r"github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|(?:AKIA|ASIA)[A-Z0-9]{16}|"
-    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b"
+    # A JWT starts a base64url run: a start inside a run would rescan it to the
+    # end for its missing dot, quadratic in the run's length.
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]{8,}+)\b"
 )
+#: The shortest stable base64 run a live secret is also removed as.
+_MIN_ENCODED = 8
 
 
 def _sensitive_key(key: str, value: Any) -> bool:
@@ -106,7 +119,8 @@ def _redact_url_userinfo(value: str) -> str:
 
 def _auth_value(match: re.Match[str]) -> str:
     scheme, spacing, quote_char, value = match.groups()
-    tail = match.string[match.end() :].lower()
+    # Only the next few characters decide; lowering the whole tail per match is quadratic.
+    tail = match.string[match.end() : match.end() + 6].lower()
     # These common natural-language phrases are not authorization values.
     # Actual header values were already scrubbed, and registered live secrets
     # were removed before this heuristic runs.
@@ -116,6 +130,22 @@ def _auth_value(match: re.Match[str]) -> str:
     ):
         return match.group(0)
     return f"{scheme}{spacing}{quote_char}{REDACTED}"
+
+
+def _base64_forms(secret: str) -> Iterator[str]:
+    """The base64 runs a secret leaves at each byte alignment, in both alphabets.
+
+    Inside a larger encoded value the secret starts at offset 0, 1 or 2 of a
+    3-byte group, so only the characters that depend on its bytes alone are kept.
+    """
+    raw = secret.encode()
+    for offset in range(3):
+        start = -(-8 * offset // 6)
+        end = 8 * (offset + len(raw)) // 6
+        if end - start < _MIN_ENCODED:
+            continue
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            yield encode(b"\0" * offset + raw).decode()[start:end]
 
 
 def _quoted_assignment(match: re.Match[str]) -> str:
@@ -160,6 +190,7 @@ class Scrubber:
             for secret in secrets:
                 if secret:
                     variants.update((secret, quote(secret, safe=""), quote_plus(secret, safe="")))
+                    variants.update(_base64_forms(secret))
             self._secrets = tuple(sorted(variants, key=len, reverse=True))
             self._encoded_patterns = {}
             for variant in self._secrets:
@@ -177,21 +208,37 @@ class Scrubber:
                         ),
                         re.escape(variant),
                     )
-                    self._encoded_patterns[variant] = re.compile(pattern)
+                    # A lookahead finds overlapping occurrences too.
+                    self._encoded_patterns[variant] = re.compile(f"(?=({pattern}))")
 
     def scoped(self, secrets: Iterable[str]) -> Scrubber:
         """Add short-lived secrets without retaining them in the shared scrubber."""
         return _ScopedScrubber(self, secrets)
 
     def literals(self, value: str) -> str:
-        """Remove registered credentials and their URL encodings from text."""
+        """Remove registered credentials and their URL and base64 encodings from text."""
+        return _replace(value, self._spans(value))
+
+    def _pair(self, pair: list[Any] | tuple[Any, ...]) -> list[Any]:
+        name, item = pair
+        return [self.text(name), REDACTED if _sensitive_key(name, item) else self.value(item)]
+
+    def _spans(self, value: str) -> list[tuple[int, int]]:
+        """Every occurrence of every registered form, overlaps included."""
         with self._lock:
             secrets = self._secrets
             encoded_patterns = self._encoded_patterns
+        spans: list[tuple[int, int]] = []
         for secret in secrets:
             pattern = encoded_patterns.get(secret)
-            value = pattern.sub(REDACTED, value) if pattern else value.replace(secret, REDACTED)
-        return value
+            if pattern is not None:
+                spans.extend((match.start(), match.end(1)) for match in pattern.finditer(value))
+                continue
+            index = value.find(secret)
+            while index >= 0:
+                spans.append((index, index + len(secret)))
+                index = value.find(secret, index + 1)
+        return spans
 
     def text(self, value: str) -> str:
         value = self.literals(value)
@@ -203,12 +250,17 @@ class Scrubber:
         value = _QUOTED_ASSIGNMENT.sub(_quoted_assignment, value)
         value = _AUTH.sub(_auth_value, value)
         value = _ASSIGNMENT.sub(_assignment, value)
+        value = _OAUTH_SIGNATURE.sub(lambda m: f"{m.group(1)}{REDACTED}", value)
         value = _SPACED_SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", value)
         value = _redact_url_userinfo(value)
         return _TOKEN_SHAPE.sub(REDACTED, value)
 
     def value(self, value: Any) -> Any:
-        """Recursively scrub strings and secret-named fields without mutating input."""
+        """Recursively scrub strings and secret-named fields without mutating input.
+
+        Numbers come back as plain ``int``, ``float`` or ``Decimal``, so a subclass
+        such as ``HTTPStatus`` serialises like its value.
+        """
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, dict):
@@ -223,12 +275,47 @@ class Scrubber:
                 )
             return cleaned
         if isinstance(value, (list, tuple)):
+            if value and all(_is_pair(item) for item in value):
+                # A header list such as [("Authorization", "OAuth ...")]: each pair is a
+                # name and its value.
+                return [self._pair(item) for item in value]
             return [self.value(item) for item in value]
-        if value is None or isinstance(value, (bool, int, float, Decimal)):
+        if value is None or isinstance(value, bool):
             return value
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, float):
+            return float(value)
+        if isinstance(value, Decimal):
+            return Decimal(value)
         if isinstance(value, bytes):
             return self.text(value.decode("utf-8", errors="replace"))
         return self.text(str(value))
+
+
+def _is_pair(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], str)
+
+
+def _replace(value: str, spans: list[tuple[int, int]]) -> str:
+    """Redact the union of the spans, so overlapping secrets leave nothing behind."""
+    if not spans:
+        return value
+    parts = []
+    last = 0
+    end = -1
+    for start, stop in sorted(spans):
+        if start > end:
+            if end >= 0:
+                parts.append(REDACTED)
+            parts.append(value[last:start])
+            end = stop
+        else:
+            end = max(end, stop)
+        last = end
+    parts.append(REDACTED)
+    parts.append(value[last:])
+    return "".join(parts)
 
 
 class _ScopedScrubber(Scrubber):
@@ -238,5 +325,5 @@ class _ScopedScrubber(Scrubber):
         self._parent = parent
         super().__init__(secrets)
 
-    def literals(self, value: str) -> str:
-        return super().literals(self._parent.literals(value))
+    def _spans(self, value: str) -> list[tuple[int, int]]:
+        return self._parent._spans(value) + super()._spans(value)
