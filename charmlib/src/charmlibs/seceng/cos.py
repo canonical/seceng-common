@@ -13,6 +13,7 @@ from typing import Any
 import ops
 
 from .health import status_from_health_file
+from .relay import HeldRelayRestart
 from .supervision import SupervisorMetrics
 from .systemd import SystemDService
 
@@ -42,7 +43,9 @@ def observe_release(
     A release without a metrics listener must not advertise the provider's
     default localhost:80 target or its generic target-down alert. The health
     file sets the unit's status; with ``progress_max_age``, a queue worker is
-    active only while every queue it serves has polled that recently.
+    active only while every queue it serves has polled that recently. With a
+    ``relay_socket``, a relay restart held while sandboxes run is applied at the
+    next update once none does, and the unit status says it is held.
 
     The charm must vendor ``cos_agent`` LIBAPI 0 at LIBPATCH 27 or later.
     """
@@ -102,4 +105,7 @@ def observe_release(
     )
     if health_file is not None and worker is not None:
         charm.framework.observe(charm.on.collect_unit_status, source.collect_health_status)
+    if relay_socket is not None:
+        # The recording service's held restart: applied once no sandbox runs, shown until then.
+        source.held_relay_restart = HeldRelayRestart(charm, root)
     return source

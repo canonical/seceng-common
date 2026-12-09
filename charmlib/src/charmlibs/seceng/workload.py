@@ -48,6 +48,9 @@ _VERSION_PATTERN = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]*\Z')
 _VENVS_DIR_NAME = 'venvs'
 _CURRENT_LINK_NAME = 'current'
 _REQUIREMENT_STAMP_NAME = '.wheelhouse-requirement'
+#: Under the install root: the version the recording service still runs from. A
+#: relay restart can be held for a long time, across worker upgrades (relay.py).
+RELAY_VERSION_FILE = '.relay-version'
 _SYSTEM_PYTHON = '/usr/bin/python3'
 # Bound for every local subprocess (virtualenv creation, pip, the import
 # self-check); without it a hung child blocks the hook until Juju kills the
@@ -318,6 +321,13 @@ class Wheelhouse:
         except OSError as err:
             raise WorkloadError(f'failed to point {self.current_link} at {version}: {err}') from err
 
+    def _relay_version(self) -> str | None:
+        try:
+            name = (self.install_root / RELAY_VERSION_FILE).read_text().strip()
+        except (FileNotFoundError, UnicodeDecodeError):
+            return None
+        return name if _VERSION_PATTERN.fullmatch(name) else None
+
     def prune(self, keep: int = 2) -> list[str]:
         """Delete all but the newest virtualenvs, returning the versions removed.
 
@@ -325,7 +335,8 @@ class Wheelhouse:
         the most recently built of the rest, because a rollback needs the
         previous one. The version 'current' names is retained whether or not it
         is among the newest, so pruning cannot delete the deployment the
-        workload is running from.
+        workload is running from; so is the version the recording service
+        still runs from while its restart is held, beyond keep.
 
         Raises ValueError if keep is less than one, and WorkloadError if the
         venvs directory cannot be read or an entry cannot be deleted.
@@ -353,6 +364,9 @@ class Wheelhouse:
                     if len(retained) >= keep:
                         break
                     retained.add(version)
+                relay = self._relay_version()
+                if relay in versions:
+                    retained.add(relay)
                 removed = [version for version in versions if version not in retained]
                 for version in removed:
                     shutil.rmtree(version, dir_fd=venvs_fd)

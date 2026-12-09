@@ -281,6 +281,12 @@ class RelayRegistry:
             self._registrations[identity] = _Registration(listener, capture)
             return socket
 
+    @property
+    def active(self) -> int:
+        """Registrations whose sandbox still has its listener: a restart would cut them."""
+        with self._lock:
+            return len(self._registrations)
+
     def _spool_sink(self, path: Path) -> AsyncRelaySpool:
         def open_spool(path: Path) -> RelaySpool:
             return RelaySpool(

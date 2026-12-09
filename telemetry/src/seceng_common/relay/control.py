@@ -1,7 +1,9 @@
 """Local, capability-protected control protocol for relay registrations.
 
 The relay service (:mod:`seceng_common.relay.service`) serves it on a private
-Unix socket. Each connection carries one JSON request line and its reply. A
+Unix socket. Each connection carries one JSON request line and its reply. The
+``registrations`` op counts the sandboxes registered now, which the charm
+reads before restarting the relay (see ``README.md``, "Relay restart policy"). A
 ``register`` connection then stays open as the registration's lease: when the
 worker closes it, or dies and the kernel closes it, a registration that was not
 deregistered is reclaimed, so its listener, threads and spool lock are freed
@@ -167,6 +169,9 @@ class _Handler(socketserver.BaseRequestHandler):
                     log_fields_dropped=log_field_drops.count("seceng-relay"),
                 )
             return counters, None
+        if request == {"op": "registrations"}:
+            # The charm holds a relay restart while any sandbox is registered.
+            return {"ok": True, "active": server.registry.active}, None
         if request == {"op": "capabilities"}:
             return {"ok": True, "features": ["sink_rejections"]}, None
         if request.get("op") == "register" and set(request) - {"traceparent", "parent_span_id"} == {

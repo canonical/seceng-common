@@ -431,3 +431,23 @@ def test_control_metrics_report_aggregate_wire_results_only(tmp_path):
         lease.close()
     finally:
         service.close()
+
+
+def test_the_registration_count_is_live_for_the_charm(tmp_path):
+    service, path = _service(tmp_path)
+    service.start()
+    try:
+        assert _request(path, {"op": "registrations"}) == {"ok": True, "active": 0}
+        step_uid = str(uuid.uuid4())
+        first, first_lease = _register(path, step_uid, "box0")
+        _second, second_lease = _register(path, step_uid, "box1")
+        assert _request(path, {"op": "registrations"}) == {"ok": True, "active": 2}
+        assert _request(path, {"op": "deregister", "capability": first["capability"]})["ok"]
+        assert _request(path, {"op": "registrations"}) == {"ok": True, "active": 1}
+        # A worker that dies ends its registration too.
+        second_lease.close()
+        assert _wait_for(lambda: _request(path, {"op": "registrations"})["active"] == 0)
+        assert _request(path, {"op": "registrations", "x": 1})["ok"] is False
+        first_lease.close()
+    finally:
+        service.close()

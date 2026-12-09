@@ -669,6 +669,19 @@ def test_prune_keeps_the_version_in_service_even_when_it_is_the_oldest(install_r
     assert sorted(path.name for path in (install_root / 'venvs').iterdir()) == ['1.0.0', '4.0.0']
 
 
+def test_prune_keeps_the_release_a_held_relay_still_runs_from(install_root: pathlib.Path) -> None:
+    """Two worker upgrades during a held relay restart must not delete the relay's tree."""
+    _make_versions(install_root / 'venvs', {'1.0.0': 100, '2.0.0': 200, '3.0.0': 300, '4.0.0': 400})
+    os.symlink('venvs/4.0.0', install_root / 'current')
+    (install_root / '.relay-version').write_text('1.0.0\n')
+
+    # The relay's release is kept beyond the two the worker keeps for itself.
+    assert Wheelhouse(install_root, _IMPORT_NAME).prune() == ['2.0.0']
+    assert sorted(path.name for path in (install_root / 'venvs').iterdir()) == ['1.0.0', '3.0.0', '4.0.0']
+    (install_root / '.relay-version').write_text('../escape\n')
+    assert Wheelhouse(install_root, _IMPORT_NAME).prune() == ['1.0.0']
+
+
 def test_prune_can_be_asked_to_keep_only_what_is_in_service(install_root: pathlib.Path) -> None:
     _make_versions(install_root / 'venvs', {'1.0.0': 100, '2.0.0': 200})
     os.symlink('venvs/1.0.0', install_root / 'current')

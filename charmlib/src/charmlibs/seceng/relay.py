@@ -1,21 +1,32 @@
 # Copyright 2026 Canonical Ltd.
 # SPDX-License-Identifier: LGPL-3.0-only
-"""Manage the optional local recording service on a sandbox worker's host."""
+"""Manage the optional local recording service on a sandbox worker's host.
+
+A restart is held while any sandbox is registered with the relay; see
+"Relay restart policy" in ``telemetry/src/seceng_common/relay/README.md``.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import pwd
 import re
+import socket
 import subprocess
+import typing
 from pathlib import Path
 
+import ops
+
 from . import journal, utils
-from .systemd import SystemDService, systemctl
+from .systemd import SystemDError, SystemDService, systemctl
+from .workload import RELAY_VERSION_FILE
 
 CONTROL = Path('/run/seceng-relay/control.sock')
+UNIT_DIR = Path('/etc/systemd/system')
 SPOOLS = Path('/var/lib/seceng-relay/steps')
 #: The service user: the relay holds the provider key and parses sandbox traffic,
 #: so it runs without root. The root worker still reaches its socket and spools.
@@ -65,6 +76,26 @@ def _ensure_user() -> None:
         )
 
 
+def registered_sandboxes(control: Path) -> int | None:
+    """How many sandboxes the relay serves now, from its control socket; None if unknown."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(2)
+            client.connect(str(control))
+            client.sendall(b'{"op":"registrations"}\n')
+            with client.makefile('rb') as stream:
+                line = stream.readline(1025)
+        if len(line) > 1024 or not line.endswith(b'\n'):
+            return None
+        answer = json.loads(line)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(answer, dict) or set(answer) != {'ok', 'active'} or answer['ok'] is not True:
+        return None
+    active = answer['active']
+    return active if type(active) is int and active >= 0 else None
+
+
 def runs_unprivileged(venv: Path) -> bool:
     """Whether a release's relay accepts the root worker while running as its own user.
 
@@ -90,7 +121,43 @@ class RecordingService:
         self.definition = unit_dir / 'seceng-relay.service'
         self.environment = root / 'relay.env'
         self.applied = root / '.relay-applied'
+        #: A restart held while sandboxes are registered: what to install once none is.
+        self.pending = root / '.relay-pending.json'
+        #: The release the running relay was started from, which pruning keeps.
+        self.running_version = root / RELAY_VERSION_FILE
+        self.control = CONTROL
         self.service = SystemDService('seceng-relay')
+
+    def sandboxes(self) -> int | None:
+        """Sandboxes a restart would cut now: none if the relay is not running, None if unknown."""
+        try:
+            if not self.service.is_active():
+                return 0
+        except SystemDError:
+            return None
+        return registered_sandboxes(self.control)
+
+    def apply_pending(self) -> bool:
+        """Run a held restart once no sandbox is registered; return whether one is still held."""
+        pending = self._read_pending()
+        if pending is None:
+            return False
+        if self.sandboxes() != 0:
+            return True
+        self._apply(**pending)
+        return False
+
+    def held_status(self) -> ops.StatusBase | None:
+        """Return the unit status while a restart is held, or None when nothing is held."""
+        if self._read_pending() is None:
+            return None
+        running = self.sandboxes()
+        if running is None:
+            return ops.MaintenanceStatus('relay restart held: running sandboxes cannot be counted')
+        if running == 0:
+            return ops.MaintenanceStatus('relay restart held: applies at the next update')
+        noun = 'sandbox' if running == 1 else 'sandboxes'
+        return ops.MaintenanceStatus(f'relay restart held: {running} {noun} still running')
 
     def configure(self, *, enabled: bool, version: str, agent_env: Path) -> None:
         """Activate a release with its filtered environment; leave older releases usable."""
@@ -112,8 +179,8 @@ class RecordingService:
                 systemctl('disable', '--now', self.definition.name, timeout=30)
                 self.definition.unlink(missing_ok=True)
                 self.service.daemon_reload()
-            self.environment.unlink(missing_ok=True)
-            self.applied.unlink(missing_ok=True)
+            for path in (self.environment, self.applied, self.pending, self.running_version):
+                path.unlink(missing_ok=True)
             return
         if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._+-]*', version):
             raise ValueError('invalid worker version')
@@ -178,7 +245,51 @@ WantedBy=multi-user.target
         )
         digest = hashlib.sha256((unit + data).encode()).hexdigest()
         if old == unit and self.applied.exists() and self.applied.read_text() == digest and self.service.is_active():
+            self.pending.unlink(missing_ok=True)
             return
+        # Nothing of ours runs before the first install; otherwise a restart cuts
+        # every registered sandbox, a key rotation's included, so it waits for none.
+        running = self.sandboxes() if old else 0
+        if running != 0:
+            self._hold(unit=unit, data=data, version=version, unprivileged=unprivileged)
+            if running is None:
+                logger.warning(
+                    'Relay restart held for %s: the running sandboxes cannot be counted, '
+                    'so the new unit and key are not live yet',
+                    self.application,
+                )
+            else:
+                logger.warning(
+                    'Relay restart held for %s: %d sandboxes still running, so the new unit and key are not live yet',
+                    self.application,
+                    running,
+                )
+            return
+        self._apply(unit=unit, data=data, version=version, unprivileged=unprivileged)
+
+    def _hold(self, *, unit: str, data: str, version: str, unprivileged: bool) -> None:
+        record = {'unit': unit, 'data': data, 'version': version, 'unprivileged': unprivileged}
+        with utils.open_file_secure(self.pending, mode=0o600) as stream:
+            stream.write(json.dumps(record))
+
+    def _read_pending(self) -> dict[str, typing.Any] | None:
+        try:
+            record = json.loads(self.pending.read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            raise ValueError('unreadable held relay restart') from None
+        if (
+            not isinstance(record, dict)
+            or set(record) != {'unit', 'data', 'version', 'unprivileged'}
+            or not all(isinstance(record[key], str) for key in ('unit', 'data', 'version'))
+            or type(record['unprivileged']) is not bool
+            or not record['unit'].startswith(_MARKER)
+        ):
+            raise ValueError('unreadable held relay restart')
+        return record
+
+    def _apply(self, *, unit: str, data: str, version: str, unprivileged: bool) -> None:
         if unprivileged:
             _ensure_user()
         with utils.open_file_secure(self.environment, mode=0o600) as stream:
@@ -189,4 +300,33 @@ WantedBy=multi-user.target
         self.service.enable()
         self.service.restart()
         with utils.open_file_secure(self.applied, mode=0o600) as stream:
-            stream.write(digest)
+            stream.write(hashlib.sha256((unit + data).encode()).hexdigest())
+        with utils.open_file_secure(self.running_version, mode=0o644) as stream:
+            stream.write(version + '\n')
+        self.pending.unlink(missing_ok=True)
+
+
+class HeldRelayRestart(ops.Object):
+    """Apply a held relay restart at the next update once no sandbox runs, and show it until then."""
+
+    def __init__(self, charm: ops.CharmBase, root: Path, unit_dir: Path | None = None) -> None:
+        super().__init__(charm, 'held-relay-restart')
+        self.recording = RecordingService(root, charm.app.name, unit_dir or UNIT_DIR)
+        self.framework.observe(charm.on.update_status, self._apply)
+        self.framework.observe(charm.on.collect_unit_status, self._status)
+
+    def _apply(self, _: ops.EventBase) -> None:
+        try:
+            self.recording.apply_pending()
+        except (OSError, ValueError, SystemDError, subprocess.SubprocessError) as err:
+            logger.warning(
+                'Could not apply the held relay restart for %s: %s', self.recording.application, type(err).__name__
+            )
+
+    def _status(self, event: ops.CollectStatusEvent) -> None:
+        try:
+            status = self.recording.held_status()
+        except (OSError, ValueError):
+            status = ops.MaintenanceStatus('relay restart held: its saved state is unreadable')
+        if status is not None:
+            event.add_status(status)
