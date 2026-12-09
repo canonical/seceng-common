@@ -26,8 +26,9 @@ _UNIT = re.compile(r"[A-Za-z0-9_.:/+-]{1,200}\Z")
 _VERSION = re.compile(r"[A-Za-z0-9_.:+-]{0,200}\Z")
 _MAX_NAMES = 32
 _MAX_INTERVAL_SECONDS = 604800
-# VMP answered, and refused the report itself: VMP is up, the body is wrong.
-_REFUSED = frozenset({400, 413, 422})
+# VMP answered, and refused the report itself: VMP is up, the body is wrong. A 404
+# is an API from before the heartbeat route: rolled back, it costs telemetry only.
+_REFUSED = frozenset({400, 404, 413, 422})
 
 
 class _LocalError(Exception):
@@ -140,9 +141,10 @@ class HeartbeatReporter:
 
     Only VMP's answer decides reachability: a transport failure, a server error
     or a refused credential counts toward ``failure_threshold``. A report this
-    process cannot build, or one VMP refuses as malformed, is dropped and
-    counted in ``local_failures`` without marking VMP unreachable, and the first
-    of a run of each is logged. Nothing propagates into the worker's main loop.
+    process cannot build, one VMP refuses as malformed, or one an API without
+    the heartbeat route answers 404, is dropped and counted in
+    ``local_failures`` without marking VMP unreachable, and the first of a run
+    of each is logged. Nothing propagates into the worker's main loop.
     """
 
     def __init__(
@@ -256,6 +258,8 @@ class HeartbeatReporter:
             logger.warning("Worker heartbeat could not be built", extra=extra)
         elif cause == "unreachable":
             logger.warning("VMP did not acknowledge the worker heartbeat", extra=extra)
+        elif cause == 404:
+            logger.warning("VMP does not serve worker heartbeats; this API predates them")
         elif cause == 413:
             logger.warning("VMP refused the worker heartbeat as too large")
         else:

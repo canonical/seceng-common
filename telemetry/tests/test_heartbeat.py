@@ -242,3 +242,23 @@ def test_local_failures_never_mark_vmp_unreachable(monkeypatch, caplog):
         "VMP did not acknowledge the worker heartbeat",
     ]
     assert "private snapshot failure" not in caplog.text
+
+
+def test_an_api_without_the_heartbeat_route_costs_telemetry_not_readiness(monkeypatch, caplog):
+    """Rolled back to an older API, workers lose only telemetry."""
+    from urllib.error import HTTPError
+
+    reporter = HeartbeatReporter(ENDPOINT, "dummy-token", lambda: {"worker": "fixture"})
+
+    @contextmanager
+    def not_found(request, timeout):
+        raise HTTPError(ENDPOINT, 404, "Not Found", {}, None)
+        yield
+
+    monkeypatch.setattr(reporter._opener, "open", not_found)
+    with caplog.at_level("WARNING", logger="seceng_common.heartbeat"):
+        for _ in range(5):
+            assert not reporter.send_once()
+    assert reporter.reachable() is True
+    assert reporter.local_failures == 5
+    assert caplog.messages == ["VMP does not serve worker heartbeats; this API predates them"]
