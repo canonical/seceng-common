@@ -80,10 +80,10 @@ def test_optional_poll_progress_for_continuous_workers(tmp_path: pathlib.Path) -
             path, now=NOW, max_age=datetime.timedelta(minutes=3), progress_max_age=datetime.timedelta(minutes=5)
         )
 
-    path.write_text(json.dumps(_report(last_polls={'queue': NOW.isoformat()})))
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()})))
     assert isinstance(status(), ops.ActiveStatus)
     for polls in ({}, {'queue': None}, {'queue': '2026-11-18T11:54:59+00:00'}):
-        path.write_text(json.dumps(_report(last_polls=polls)))
+        path.write_text(json.dumps(_report(task_queues=['queue'], last_polls=polls)))
         assert isinstance(status(), ops.WaitingStatus)
 
 
@@ -102,7 +102,7 @@ def test_a_queue_whose_pollers_temporal_refused_to_show_is_active_and_says_so(
     tmp_path: pathlib.Path, polls: dict[str, str | None]
 ) -> None:
     path = tmp_path / 'health.json'
-    path.write_text(json.dumps(_report(last_polls=polls, unchecked_polls=['queue'])))
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls=polls, unchecked_polls=['queue'])))
     status = _progress(path)
     assert status == ops.ActiveStatus(UNCHECKED_POLL_STATUS)
     assert status.message == 'worker preflight is ready; queue poll unchecked: DescribeTaskQueue denied'
@@ -110,9 +110,12 @@ def test_a_queue_whose_pollers_temporal_refused_to_show_is_active_and_says_so(
 
 def test_only_the_refused_queue_skips_its_poll_check(tmp_path: pathlib.Path) -> None:
     path = tmp_path / 'health.json'
-    path.write_text(json.dumps(_report(last_polls={'other': None}, unchecked_polls=['queue'])))
+    queues = ['queue', 'other']
+    path.write_text(json.dumps(_report(task_queues=queues, last_polls={'other': None}, unchecked_polls=['queue'])))
     assert _progress(path) == ops.WaitingStatus('worker has not polled its queues')
-    path.write_text(json.dumps(_report(last_polls={'other': NOW.isoformat()}, unchecked_polls=['queue'])))
+    path.write_text(
+        json.dumps(_report(task_queues=queues, last_polls={'other': NOW.isoformat()}, unchecked_polls=['queue']))
+    )
     assert _progress(path) == ops.ActiveStatus(UNCHECKED_POLL_STATUS)
     # Dependencies and preflight still decide first.
     path.write_text(json.dumps(_report(unchecked_polls=['queue'], dependencies={'temporal': False})))
@@ -125,5 +128,52 @@ def test_only_the_refused_queue_skips_its_poll_check(tmp_path: pathlib.Path) -> 
 @pytest.mark.parametrize('unchecked', ['queue', [1], ['q'] * 33, {'queue': True}])
 def test_a_malformed_unchecked_list_is_unavailable(tmp_path: pathlib.Path, unchecked: object) -> None:
     path = tmp_path / 'health.json'
-    path.write_text(json.dumps(_report(last_polls={'queue': NOW.isoformat()}, unchecked_polls=unchecked)))
+    path.write_text(
+        json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()}, unchecked_polls=unchecked))
+    )
     assert _progress(path) == ops.WaitingStatus('worker health is unavailable')
+
+
+@pytest.mark.parametrize(
+    ('queues', 'polls', 'unchecked'),
+    [
+        # Two queues served, one polled: the other never polled at all.
+        (['a', 'b'], {'a': NOW.isoformat()}, []),
+        # One queue unchecked, the other never polled.
+        (['a', 'b'], {}, ['a']),
+        # An unchecked queue the worker does not serve exempts nothing.
+        (['b'], {}, ['a']),
+        # A worker that serves no queue has polled nothing.
+        ([], {}, []),
+    ],
+    ids=['one-of-two-polled', 'unchecked-and-never-polled', 'unchecked-elsewhere', 'no-queues'],
+)
+def test_every_served_queue_must_poll_before_the_unit_is_active(
+    tmp_path: pathlib.Path, queues: list[str], polls: dict[str, str], unchecked: list[str]
+) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(task_queues=queues, last_polls=polls, unchecked_polls=unchecked)))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues')
+
+
+def test_a_worker_that_does_not_list_its_queues_is_not_taken_as_working(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(last_polls={'queue': NOW.isoformat()})))
+    assert _progress(path) == ops.WaitingStatus('worker has not reported its queues')
+    # Without the progress check, task_queues is not needed.
+    assert _status(path) == ops.ActiveStatus('worker preflight is ready')
+
+
+def test_staleness_follows_the_writers_own_interval(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    eight_minutes_ago = (NOW - datetime.timedelta(minutes=8)).isoformat()
+    path.write_text(json.dumps(_report(updated_at=eight_minutes_ago)))
+    assert _status(path) == ops.WaitingStatus('worker health is stale')
+    # A writer every 5 minutes is current for 15: the fallback 3 minutes no longer decides.
+    path.write_text(json.dumps(_report(updated_at=eight_minutes_ago, update_interval_seconds=300)))
+    assert isinstance(_status(path), ops.ActiveStatus)
+    path.write_text(json.dumps(_report(update_interval_seconds=10, updated_at=eight_minutes_ago)))
+    assert _status(path) == ops.WaitingStatus('worker health is stale')
+    for invalid in (0, -1, 86401, 1.5, '60', True):
+        path.write_text(json.dumps(_report(update_interval_seconds=invalid)))
+        assert _status(path) == ops.WaitingStatus('worker health is unavailable')

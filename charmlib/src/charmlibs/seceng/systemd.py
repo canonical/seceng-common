@@ -42,6 +42,35 @@ class SystemDError(Exception):
     """Base error for systemd operations, safe for Juju status messages."""
 
 
+def systemctl(
+    *arguments: str, check: bool = True, timeout: int = _TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess[bytes]:
+    """Run one bounded systemctl command in a clean environment and retain its output.
+
+    Every systemctl call of this library goes through here. Raises SystemDError
+    if systemctl cannot be executed or outlives its timeout, and, unless check
+    is unset, if it exits non-zero.
+    """
+    command = ' '.join(arguments)
+    try:
+        result = subprocess.run(
+            [_SYSTEMCTL, *arguments],
+            check=False,
+            capture_output=True,
+            env=utils.clean_env(),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise SystemDError(f'systemctl {command} did not finish within {timeout} seconds') from err
+    except OSError as err:
+        raise SystemDError(f'failed to run systemctl {command}: {err}') from err
+    if check and result.returncode != 0:
+        raise SystemDError(
+            f'systemctl {command} failed with exit status {result.returncode}{utils.stderr_detail(result.stderr)}'
+        )
+    return result
+
+
 class SystemDService:
     """A systemd service unit, named without its '.service' suffix."""
 
@@ -124,21 +153,4 @@ class SystemDService:
         self, *arguments: str, check: bool = True, timeout: int = _TIMEOUT_SECONDS
     ) -> subprocess.CompletedProcess[bytes]:
         """Run a bounded systemctl command and retain its output."""
-        command = ' '.join(arguments)
-        try:
-            result = subprocess.run(
-                [_SYSTEMCTL, *arguments],
-                check=False,
-                capture_output=True,
-                env=utils.clean_env(),
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as err:
-            raise SystemDError(f'systemctl {command} did not finish within {timeout} seconds') from err
-        except OSError as err:
-            raise SystemDError(f'failed to run systemctl {command}: {err}') from err
-        if check and result.returncode != 0:
-            raise SystemDError(
-                f'systemctl {command} failed with exit status {result.returncode}{utils.stderr_detail(result.stderr)}'
-            )
-        return result
+        return systemctl(*arguments, check=check, timeout=timeout)

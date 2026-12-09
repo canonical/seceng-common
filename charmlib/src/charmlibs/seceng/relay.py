@@ -5,16 +5,21 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import pwd
 import re
 import subprocess
 from pathlib import Path
 
 from . import journal, utils
-from .systemd import SystemDService
+from .systemd import SystemDService, systemctl
 
 CONTROL = Path('/run/seceng-relay/control.sock')
 SPOOLS = Path('/var/lib/seceng-relay/steps')
+#: The service user: the relay holds the provider key and parses sandbox traffic,
+#: so it runs without root. The root worker still reaches its socket and spools.
+USER = 'seceng-relay'
 _MARKER = '# Managed seceng recording service\n'
 _PASSTHROUGH = frozenset(
     {
@@ -33,10 +38,40 @@ _PASSTHROUGH = frozenset(
         'SECENG_RELAY_OTLP_ENDPOINT',
     }
 )
+logger = logging.getLogger(__name__)
+
+
+def _ensure_user() -> None:
+    """Create the relay's system user and group once, without a home or a login shell."""
+    try:
+        pwd.getpwnam(USER)
+    except KeyError:
+        subprocess.run(
+            [
+                '/usr/sbin/useradd',
+                '--system',
+                '--user-group',
+                '--no-create-home',
+                '--home-dir',
+                '/nonexistent',
+                '--shell',
+                '/usr/sbin/nologin',
+                USER,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+            env=utils.clean_env(),
+        )
 
 
 class RecordingService:
-    """Install one host service from the active worker's wheelhouse, across credential rotations."""
+    """Install one host service from the active worker's wheelhouse, across credential rotations.
+
+    The service runs as its own system user with a hardened unit and bounded
+    memory and tasks. Its listener sockets stay in the host ``/tmp``, where the
+    LXD daemon dials them, so the unit keeps the host ``/tmp`` writable.
+    """
 
     def __init__(self, root: Path, application: str, unit_dir: Path) -> None:
         self.root = root
@@ -55,13 +90,15 @@ class RecordingService:
         if old and not old.startswith(_MARKER):
             raise ValueError('recording service name already in use')
         if not enabled or not agent_env.exists():
-            if old:
-                subprocess.run(
-                    ['/usr/bin/systemctl', 'disable', '--now', self.definition.name],
-                    check=True,
-                    timeout=30,
-                    capture_output=True,
+            if enabled:
+                # A sandboxed agent loses its model route here: say so.
+                logger.warning(
+                    'Recording service is disabled for %s: the agent environment file %s is missing',
+                    self.application,
+                    agent_env,
                 )
+            if old:
+                systemctl('disable', '--now', self.definition.name, timeout=30)
                 self.definition.unlink(missing_ok=True)
                 self.service.daemon_reload()
             self.environment.unlink(missing_ok=True)
@@ -81,6 +118,8 @@ Description=Host model recording service
 After=network-online.target
 [Service]
 Type=simple
+User={USER}
+Group={USER}
 LogNamespace={self.application}
 UMask=0077
 RuntimeDirectory=seceng-relay
@@ -95,6 +134,30 @@ Environment=SECENG_RELAY_DRAIN_SECONDS=2 SECENG_RELAY_SWEEP_SECONDS=3600 SECENG_
 Environment=SECENG_RELAY_QUEUE_SIZE=16 SECENG_RELAY_MAX_CHUNK_BYTES=1048576 SECENG_RELAY_MAX_REQUEST_BYTES=16777216
 Environment=SECENG_RELAY_MAX_RESPONSE_BYTES=16777216 SECENG_RELAY_MAX_EVENT_BYTES=16777216
 Environment=SECENG_RELAY_MAX_RECORD_BYTES=33554432 SECENG_RELAY_HEALTH_FILE_ENABLED=1
+Environment=SECENG_RELAY_MAX_HOST_CONNECTIONS=256 SECENG_RELAY_MAX_HOST_REQUEST_BYTES=268435456
+Environment=SECENG_RELAY_MAX_SPOOL_BYTES=268435456
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/tmp
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryHigh=1536M
+MemoryMax=2G
+TasksMax=4096
 ExecStart={binary}
 Restart=on-failure
 RestartSec=5
@@ -105,6 +168,7 @@ WantedBy=multi-user.target
         digest = hashlib.sha256((unit + data).encode()).hexdigest()
         if old == unit and self.applied.exists() and self.applied.read_text() == digest and self.service.is_active():
             return
+        _ensure_user()
         with utils.open_file_secure(self.environment, mode=0o600) as stream:
             stream.write(data)
         with utils.open_file_secure(self.definition, mode=0o644) as stream:

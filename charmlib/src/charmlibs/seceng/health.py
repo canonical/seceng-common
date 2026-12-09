@@ -32,9 +32,12 @@ def status_from_health_file(
 
     The worker owns the file. Missing, old, malformed, and symlinked files are
     treated as unavailable; a current explicit preflight failure is blocked.
-    When progress_max_age is supplied, every queue must have a recent poll,
-    except a queue the worker lists in ``unchecked_polls``: Temporal refused to
-    show it its pollers, so the unit is active without that check and says so.
+    A file is old after three of the writer's own ``update_interval_seconds``;
+    ``max_age`` applies only to a writer that does not state its interval.
+    When progress_max_age is supplied, every queue in the worker's
+    ``task_queues`` must have a recent poll, except a queue it also lists in
+    ``unchecked_polls``: Temporal refused to show it its pollers, so the unit is
+    active without that check and says so. A queue without a poll waits.
     Scheduled workers can omit it and evaluate their own timer's progress.
     The caller separately checks systemd liveness.
     """
@@ -60,6 +63,11 @@ def status_from_health_file(
         updated = datetime.datetime.fromisoformat(report['updated_at'])
         if updated.tzinfo is None or updated.utcoffset() is None:
             raise ValueError('naive timestamp')
+        interval = report.get('update_interval_seconds')
+        if interval is not None:
+            if type(interval) is not int or not 1 <= interval <= 86400:
+                raise ValueError('invalid update interval')
+            max_age = 3 * datetime.timedelta(seconds=interval)
         age = current - updated
         if age < datetime.timedelta(seconds=-30) or age > max_age:
             return ops.WaitingStatus('worker health is stale')
@@ -78,21 +86,35 @@ def status_from_health_file(
         return ops.WaitingStatus('worker health is unavailable')
 
 
+def _queue_names(report: dict[str, object], key: str) -> list[str]:
+    value = report.get(key, [])
+    if not isinstance(value, list) or len(value) > 32 or not all(isinstance(q, str) for q in value):
+        raise ValueError(f'invalid {key}')
+    return value
+
+
 def _progress_status(
     report: dict[str, object], current: datetime.datetime, progress_max_age: datetime.timedelta
 ) -> ops.StatusBase:
-    """Require a recent poll on every queue, except one whose pollers Temporal refused to show."""
-    unchecked = report.get('unchecked_polls', [])
-    if not isinstance(unchecked, list) or len(unchecked) > 32 or not all(isinstance(q, str) for q in unchecked):
-        raise ValueError('invalid unchecked polls')
-    polls = report.get('last_polls')
+    """Require a recent poll on every served queue, except one whose pollers Temporal refused to show.
+
+    The worker's own ``task_queues`` lists what it serves: a queue that never
+    polled has no entry in ``last_polls`` at all, so the polls alone cannot say.
+    """
+    if 'task_queues' not in report:
+        return ops.WaitingStatus('worker has not reported its queues')
+    queues = _queue_names(report, 'task_queues')
+    exempt = set(_queue_names(report, 'unchecked_polls')) & set(queues)
+    polls = report.get('last_polls', {})
     if not isinstance(polls, dict) or len(polls) > 32:
+        raise ValueError('invalid polls')
+    if not queues:
         return ops.WaitingStatus('worker has not polled its queues')
-    checked = {queue: timestamp for queue, timestamp in polls.items() if queue not in unchecked}
-    if not checked and not unchecked:
-        return ops.WaitingStatus('worker has not polled its queues')
-    for timestamp in checked.values():
-        if timestamp is None:
+    for queue in queues:
+        if queue in exempt:
+            continue
+        timestamp = polls.get(queue)
+        if not isinstance(timestamp, str):
             return ops.WaitingStatus('worker has not polled its queues')
         polled = datetime.datetime.fromisoformat(timestamp)
         if polled.tzinfo is None or polled.utcoffset() is None:
@@ -100,4 +122,4 @@ def _progress_status(
         poll_age = current - polled
         if poll_age < datetime.timedelta(seconds=-30) or poll_age > progress_max_age:
             return ops.WaitingStatus('worker has not polled its queues recently')
-    return ops.ActiveStatus(UNCHECKED_POLL_STATUS if unchecked else 'worker preflight is ready')
+    return ops.ActiveStatus(UNCHECKED_POLL_STATUS if exempt else 'worker preflight is ready')

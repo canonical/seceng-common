@@ -27,6 +27,8 @@ def test_missing_stale_and_fresh_health_do_not_duplicate_native_gauges(
 
     library = ModuleType('fixture')
     monkeypatch.setattr(library, 'COSAgentProvider', Provider, raising=False)
+    monkeypatch.setattr(library, 'LIBAPI', 0, raising=False)
+    monkeypatch.setattr(library, 'LIBPATCH', 27, raising=False)
     monkeypatch.setitem(sys.modules, 'charms.grafana_agent.v0.cos_agent', library)
 
     class Charm(ops.CharmBase):
@@ -66,3 +68,55 @@ def test_missing_stale_and_fresh_health_do_not_duplicate_native_gauges(
         b'# TYPE vmp_worker_restarts_total counter',
         b'vmp_worker_restarts_total{worker="fixture"} 4',
     ]
+
+
+def test_the_release_status_can_require_every_queue_to_be_polled(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / 'worker-health.json'
+
+    class Provider(ops.Object):
+        def __init__(self, charm: ops.CharmBase, **kwargs: Any) -> None:
+            super().__init__(charm, 'fixture-provider')
+
+    library = ModuleType('fixture')
+    monkeypatch.setattr(library, 'COSAgentProvider', Provider, raising=False)
+    monkeypatch.setattr(library, 'LIBAPI', 0, raising=False)
+    monkeypatch.setattr(library, 'LIBPATCH', 27, raising=False)
+    monkeypatch.setitem(sys.modules, 'charms.grafana_agent.v0.cos_agent', library)
+    now = datetime.datetime.now(datetime.UTC)
+    path.write_text(
+        json.dumps(
+            {
+                'schema_version': 'vmp.worker-health.v1',
+                'updated_at': now.isoformat(),
+                'preflight_ok': True,
+                'dependencies': {'temporal': True},
+                'task_queues': ['a', 'b'],
+                'last_polls': {'a': now.isoformat()},
+            }
+        )
+    )
+
+    def status(**options: Any) -> object:
+        class Charm(ops.CharmBase):
+            def __init__(self, framework: ops.Framework) -> None:
+                super().__init__(framework)
+                self.cos_agent = observe_release(
+                    self,
+                    root=tmp_path,
+                    service=SystemDService('fixture-health'),
+                    worker='fixture',
+                    endpoints=[],
+                    health_file=path,
+                    **options,
+                )
+
+        ctx = testing.Context(Charm, meta={'name': 'fixture', 'provides': {'cos-agent': {'interface': 'cos_agent'}}})
+        return ctx.run(ctx.on.collect_unit_status(), testing.State()).unit_status
+
+    # Queue b never polled: ready is not working.
+    assert status(progress_max_age=datetime.timedelta(minutes=10)) == testing.WaitingStatus(
+        'worker has not polled its queues'
+    )
+    assert isinstance(status(), ops.UnknownStatus)

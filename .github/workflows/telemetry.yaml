@@ -60,3 +60,21 @@ jobs:
           uv pip install --upgrade "opentelemetry-api<2" "opentelemetry-sdk<2" \
             "opentelemetry-exporter-otlp-proto-common<2" "opentelemetry-proto<2"
           uv run --no-sync pytest
+
+  # The charm library's own checks: lint, strict typing of src and tests, unit tests.
+  charmlib:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: charmlib
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version comes from git history (setuptools_scm, root "..").
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uvx --with tox-uv tox -e lint,static,unit

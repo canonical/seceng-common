@@ -28,7 +28,7 @@ def test_budget_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     runtime = tmp_path / 'run'
     monkeypatch.setattr(journal, '_RUNTIME', runtime)
     systemd = tmp_path / 'etc/systemd'
-    call = Mock()
+    call = Mock(return_value=subprocess.CompletedProcess([], 0, b'', b''))
     monkeypatch.setattr(subprocess, 'run', call)
     journal.ensure_limits('api', systemd)
     journal.ensure_limits('web', systemd)

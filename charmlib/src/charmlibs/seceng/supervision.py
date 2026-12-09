@@ -14,13 +14,12 @@ import os
 import pathlib
 import re
 import socket
-import subprocess
 import typing
 
 import ops
 
 from . import utils
-from .systemd import SystemDService
+from .systemd import SystemDError, SystemDService, systemctl
 
 _UNIT_DIR = pathlib.Path('/etc/systemd/system')
 _MARKER = '# Managed by charmlibs.seceng supervision\n'
@@ -28,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 def _ctl(*args: str, check: bool = True) -> int:
-    return subprocess.run(['/usr/bin/systemctl', *args], check=check, timeout=20, capture_output=True).returncode
+    return systemctl(*args, check=check, timeout=20).returncode
 
 
 def _write(path: pathlib.Path, data: str) -> None:
@@ -165,7 +164,8 @@ class SupervisorMetrics(ops.Object):
     def scrape_jobs(self) -> list[dict[str, typing.Any]]:
         try:
             port = self._existing_port() if self._namespace() is not None and _own_contents(self._applied) else None
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
+            logger.warning('Unit supervision metrics for %s are not advertised: %s', self._service, type(err).__name__)
             return []
         if port is None:
             return []
@@ -185,8 +185,8 @@ class SupervisorMetrics(ops.Object):
                     self._enable(namespace)
                     return
             self._disable()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            logger.warning('Could not reconcile unit supervision metrics')
+        except (OSError, ValueError, SystemDError) as err:
+            logger.warning('Could not reconcile unit supervision metrics for %s: %s', self._service, type(err).__name__)
 
     def _enable(self, namespace: str) -> None:
         old_template = _own_contents(self._template)
@@ -263,5 +263,5 @@ WantedBy=sockets.target
     def _stop(self, _: ops.EventBase) -> None:
         try:
             self._disable()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            logger.warning('Could not remove unit supervision metrics')
+        except (OSError, ValueError, SystemDError) as err:
+            logger.warning('Could not remove unit supervision metrics for %s: %s', self._service, type(err).__name__)

@@ -42,6 +42,7 @@ def write_health_file(
     last_error_class: str | None = None,
     task_queues: list[str] | None = None,
     unchecked_polls: list[str] | None = None,
+    update_interval_seconds: int | None = None,
 ) -> bool:
     """Publish a content-free snapshot; failure never propagates to the worker.
 
@@ -50,6 +51,8 @@ def write_health_file(
     ``unchecked_polls`` names the queues whose polls Temporal refused to show.
     A queue, dependency or error class the shared name grammar refuses is
     written as ``Other``, so one odd name never stops the file updating.
+    ``update_interval_seconds`` tells the charm how often to expect a write: it
+    reads the file as stale after three intervals.
     """
     try:
         _write_health_file(
@@ -61,6 +64,7 @@ def write_health_file(
             last_error_class=last_error_class,
             task_queues=task_queues,
             unchecked_polls=unchecked_polls,
+            update_interval_seconds=update_interval_seconds,
         )
         return True
     except Exception:
@@ -77,6 +81,7 @@ def _write_health_file(
     last_error_class: str | None,
     task_queues: list[str] | None,
     unchecked_polls: list[str] | None,
+    update_interval_seconds: int | None = None,
 ) -> None:
     temp_path: str | None = None
     try:
@@ -129,6 +134,13 @@ def _write_health_file(
             report["task_queues"] = _names(task_queues, "invalid queues")
         if unchecked_polls is not None:
             report[UNCHECKED_POLLS] = sorted(_names(unchecked_polls, "invalid unchecked queues"))
+        if update_interval_seconds is not None:
+            if (
+                type(update_interval_seconds) is not int
+                or not 1 <= update_interval_seconds <= 86400
+            ):
+                raise ValueError("invalid update interval")
+            report["update_interval_seconds"] = update_interval_seconds
         encoded = json.dumps(report, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > _MAX_BYTES:
             raise ValueError("health report too large")
@@ -192,6 +204,7 @@ class LocalHealthReporter:
                 last_error_class=report.get("last_error_class"),
                 task_queues=report.get("task_queues"),
                 unchecked_polls=report.get(UNCHECKED_POLLS),
+                update_interval_seconds=min(86400, math.ceil(self._interval)),
             )
         except Exception as exc:
             if not self._failing:

@@ -104,3 +104,28 @@ def test_older_background_snapshot_cannot_overwrite_new_preflight_failure(tmp_pa
     release.set()
     assert reporter.stop(5)
     assert json.loads(path.read_text())["last_error_class"] == "RuntimeError"
+
+
+def test_the_file_states_how_often_it_is_written_so_the_charm_owns_no_interval(tmp_path):
+    path = tmp_path / "health.json"
+    reporter = LocalHealthReporter(
+        path, lambda: {"preflight_ok": True, "dependencies": {}}, interval_seconds=120
+    )
+    assert reporter.write_once()
+    assert json.loads(path.read_text())["update_interval_seconds"] == 120
+    fractional = LocalHealthReporter(
+        path, lambda: {"preflight_ok": True, "dependencies": {}}, interval_seconds=0.25
+    )
+    assert fractional.write_once()
+    assert json.loads(path.read_text())["update_interval_seconds"] == 1
+
+
+def test_an_invalid_interval_is_never_written(tmp_path):
+    from seceng_common.health import write_health_file
+
+    path = tmp_path / "health.json"
+    for invalid in (0, 86401, 1.5, True):
+        assert not write_health_file(
+            path, preflight_ok=True, dependencies={}, update_interval_seconds=invalid
+        )
+    assert not path.exists()

@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import pathlib
 import re
-import subprocess
 
 from . import utils
+from .systemd import SystemDError, systemctl
 
 _POLICY = '[Journal]\nStorage=persistent\nSystemMaxUse=2G\nRuntimeMaxUse=2G\n'
 _RUNTIME = pathlib.Path('/run/systemd')
@@ -48,13 +48,7 @@ def ensure_limits(application: str, systemd_dir: pathlib.Path) -> None:
     if pending.exists():
         if (_RUNTIME / f'journal.{name}' / 'stdout').exists():
             try:
-                subprocess.run(
-                    ['/usr/bin/systemctl', 'try-restart', f'systemd-journald@{name}.service'],
-                    env=utils.clean_env(),
-                    capture_output=True,
-                    check=True,
-                    timeout=60,
-                )
-            except subprocess.SubprocessError as err:
+                systemctl('try-restart', f'systemd-journald@{name}.service', timeout=60)
+            except SystemDError as err:
                 raise OSError(f'could not apply journal limits for {name}') from err
         pending.unlink(missing_ok=True)
