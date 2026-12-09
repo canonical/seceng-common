@@ -58,15 +58,11 @@ def _relay_snapshot(path: str) -> tuple[dict[str, int], int | None]:
 
 
 def _relay_exports(path: str) -> dict[str, typing.Any]:
-    try:
-        result = _request(path, b'{"op":"export_diagnostics"}\n')
-        if set(result) == {'ok', 'otlp', 'heartbeat', 'log_fields_dropped'}:
-            return result
-    except (OSError, ValueError, RecursionError):
-        pass
-    # Units can upgrade the charm and worker release independently.
-    legacy = _request(path, b'{"op":"export_counts"}\n')
-    return legacy if set(legacy) == {'ok', 'otlp'} else {}
+    """Return the relay's export counts; raise when a relay does not answer them."""
+    result = _request(path, b'{"op":"export_diagnostics"}\n')
+    if set(result) != {'ok', 'otlp', 'heartbeat', 'log_fields_dropped'}:
+        raise ValueError('invalid sample')
+    return result
 
 
 def render(namespace: str, worker: str, service: SystemDService, relay: str | None) -> bytes:

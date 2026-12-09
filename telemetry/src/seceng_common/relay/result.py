@@ -12,5 +12,5 @@ class CaptureResult:
     spool_dropped: int
     drained: bool
     spool_usable: bool
-    # None denotes a legacy control peer or counters that have not drained.
+    # None until the counters drain.
     sink_rejections: int | None = None

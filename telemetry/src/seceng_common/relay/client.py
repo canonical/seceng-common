@@ -34,7 +34,6 @@ class RelayRegistration:
 
     socket: Path
     capability: str = field(repr=False)
-    extended_counts: bool = False
     lease: _Connection | None = field(default=None, repr=False, compare=False)
 
 
@@ -108,13 +107,6 @@ class RelayClient:
         A lost reply is never retried: the relay reclaims that registration
         when this call closes the connection.
         """
-        try:
-            self.check_ready()
-            extended_counts = True
-        except RelayClientError:
-            # A legacy peer refuses this read-only query. Registration still
-            # decides availability and is never retried after an uncertain reply.
-            extended_counts = False
         request = {
             "op": "register",
             "step_uid": step_uid,
@@ -145,13 +137,11 @@ class RelayClient:
             # Closing the lease makes the relay reclaim what it registered.
             lease.close()
             raise RelayClientError("invalid relay control response")
-        return RelayRegistration(Path(path), capability, extended_counts, lease)
+        return RelayRegistration(Path(path), capability, lease)
 
     def deregister(self, registration: RelayRegistration) -> CaptureResult:
         """Close one listener and return whether its retained spool can be merged."""
         request: dict[str, Any] = {"op": "deregister", "capability": registration.capability}
-        if registration.extended_counts:
-            request["include_sink_rejections"] = True
         try:
             response = self._request(request)
         finally:
@@ -159,9 +149,14 @@ class RelayClient:
             # and a registration still active is reclaimed by the relay.
             if registration.lease is not None:
                 registration.lease.close()
-        names = {"observed", "dropped", "spool_dropped", "drained", "spool_usable"}
-        if registration.extended_counts:
-            names.add("sink_rejections")
+        names = {
+            "observed",
+            "dropped",
+            "spool_dropped",
+            "drained",
+            "spool_usable",
+            "sink_rejections",
+        }
         if (
             set(response) != names | {"ok"}
             or any(
@@ -170,8 +165,7 @@ class RelayClient:
             )
             or any(type(response[name]) is not bool for name in ("drained", "spool_usable"))
             or (
-                registration.extended_counts
-                and response["sink_rejections"] is not None
+                response["sink_rejections"] is not None
                 and (
                     type(response["sink_rejections"]) is not int or response["sink_rejections"] < 0
                 )

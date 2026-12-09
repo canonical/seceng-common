@@ -157,18 +157,17 @@ class _Handler(socketserver.BaseRequestHandler):
     ) -> tuple[dict[str, Any], str | None]:
         if request == {"op": "metrics"}:
             return {"ok": True, **server.registry.metrics.snapshot()}, None
-        if request in ({"op": "export_counts"}, {"op": "export_diagnostics"}):
+        if request == {"op": "export_diagnostics"}:
             from seceng_common.export_metrics import exports
             from seceng_common.operational_logging import log_field_drops
 
             totals = exports.snapshot()
-            counters: dict[str, Any] = {"ok": True, "otlp": totals.get("otlp")}
-            if request["op"] == "export_diagnostics":
-                counters.update(
-                    heartbeat=totals.get("heartbeat"),
-                    log_fields_dropped=log_field_drops.count("seceng-relay"),
-                )
-            return counters, None
+            return {
+                "ok": True,
+                "otlp": totals.get("otlp"),
+                "heartbeat": totals.get("heartbeat"),
+                "log_fields_dropped": log_field_drops.count("seceng-relay"),
+            }, None
         if request == {"op": "registrations"}:
             # The charm holds a relay restart while any sandbox is registered.
             return {"ok": True, "active": server.registry.active}, None
@@ -203,13 +202,7 @@ class _Handler(socketserver.BaseRequestHandler):
             with server.ownership_lock:
                 server.ownership[token] = (request["step_uid"], request["sandbox"])
             return {"ok": True, "socket": str(path), "capability": token}, token
-        if request.get("op") == "deregister" and set(request) in (
-            {"op", "capability"},
-            {"op", "capability", "include_sink_rejections"},
-        ):
-            extended = request.get("include_sink_rejections", False)
-            if type(extended) is not bool:
-                return {"ok": False, "error": "invalid request"}, None
+        if request.get("op") == "deregister" and set(request) == {"op", "capability"}:
             token = request["capability"]
             if not isinstance(token, str) or len(token) > 128:
                 return {"ok": False, "error": "registration refused"}, None
@@ -231,9 +224,8 @@ class _Handler(socketserver.BaseRequestHandler):
                 "spool_dropped": result.spool_dropped,
                 "drained": result.drained,
                 "spool_usable": result.spool_usable,
+                "sink_rejections": result.sink_rejections,
             }
-            if extended:
-                response["sink_rejections"] = result.sink_rejections
             return response, None
         return {"ok": False, "error": "invalid request"}, None
 

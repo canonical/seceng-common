@@ -134,6 +134,7 @@ def test_capability_controls_one_listener_and_spool(tmp_path):
             "spool_dropped",
             "drained",
             "spool_usable",
+            "sink_rejections",
         }
         assert result["ok"] and result["drained"] and result["spool_usable"]
         assert result["observed"] == 1 and not os.path.exists(registration["socket"])
@@ -304,28 +305,26 @@ def test_readiness_rejects_missing_capture_capabilities(tmp_path, monkeypatch):
         client.check_ready()
 
 
-def test_client_falls_back_to_legacy_control_without_guessing_rejection_counts(
-    tmp_path, monkeypatch
-):
+def test_the_client_speaks_one_protocol_with_no_legacy_fallback(tmp_path, monkeypatch):
+    """Nothing older was released: register asks once, and every reply carries the rejections."""
     client = RelayClient(tmp_path / "relay.sock", timeout=2)
     requests = []
+    counts = {
+        "ok": True,
+        "observed": 1,
+        "dropped": 1,
+        "spool_dropped": 1,
+        "drained": True,
+        "spool_usable": True,
+    }
 
-    def legacy(request):
+    def peer(request):
         requests.append(request)
-        if request["op"] == "capabilities":
-            raise RelayClientError("legacy peer")
         if request["op"] == "register":
             return {"ok": True, "socket": "/tmp/relay.sock", "capability": "a" * 43}
-        return {
-            "ok": True,
-            "observed": 1,
-            "dropped": 1,
-            "spool_dropped": 1,
-            "drained": True,
-            "spool_usable": True,
-        }
+        return answer
 
-    monkeypatch.setattr(client, "_send", _fake_send(legacy))
+    monkeypatch.setattr(client, "_send", _fake_send(peer))
     registration = client.register(
         step_uid=str(uuid.uuid4()),
         sandbox="candidate",
@@ -334,9 +333,41 @@ def test_client_falls_back_to_legacy_control_without_guessing_rejection_counts(
         key_name="dev",
         attempt=1,
     )
-    result = client.deregister(registration)
-    assert result.sink_rejections is None
+    assert [request["op"] for request in requests] == ["register"]
+    # A reply without the rejection count is malformed, not a legacy peer.
+    answer = counts
+    with pytest.raises(RelayClientError, match="invalid"):
+        client.deregister(registration)
+    answer = {**counts, "sink_rejections": 0}
+    assert client.deregister(registration).sink_rejections == 0
     assert requests[-1] == {"op": "deregister", "capability": "a" * 43}
+
+
+def test_the_relay_refuses_the_cut_protocol_variants(tmp_path):
+    service, path = _service(tmp_path)
+    service.start()
+    try:
+        registration, lease = _register(path, str(uuid.uuid4()))
+        for request in (
+            {"op": "export_counts"},
+            {
+                "op": "deregister",
+                "capability": registration["capability"],
+                "include_sink_rejections": True,
+            },
+        ):
+            assert _request(path, request) == {"ok": False, "error": "invalid request"}
+        result = _request(path, {"op": "deregister", "capability": registration["capability"]})
+        assert result["ok"] and result["sink_rejections"] == 0
+        assert set(_request(path, {"op": "export_diagnostics"})) == {
+            "ok",
+            "otlp",
+            "heartbeat",
+            "log_fields_dropped",
+        }
+        lease.close()
+    finally:
+        service.close()
 
 
 def test_negotiated_rejections_report_recording_thread_failure(tmp_path, monkeypatch):
@@ -357,7 +388,6 @@ def test_negotiated_rejections_report_recording_thread_failure(tmp_path, monkeyp
             key_name="dev",
             attempt=1,
         )
-        assert registration.extended_counts
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(registration.socket))) as http:
             assert (
                 http.post(

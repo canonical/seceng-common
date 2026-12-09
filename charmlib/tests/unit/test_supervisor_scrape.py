@@ -1,6 +1,10 @@
 """Only bounded aggregate state is visible from the unit-local scrape."""
 
 import io
+import pathlib
+import socket
+import threading
+import time
 
 import pytest
 
@@ -13,7 +17,8 @@ def test_relay_trace_export_is_separate_from_relay_calls(monkeypatch: pytest.Mon
     calls = dict.fromkeys(scrape._OUTCOMES, 17)
     monkeypatch.setattr(scrape, '_relay_snapshot', lambda _: (calls, None))
     for sample, expected in (([22, 1], True), (None, False), ([3, -1], False)):
-        monkeypatch.setattr(scrape, '_request', lambda p, msg: {'ok': True, 'otlp': sample})
+        answer = {'ok': True, 'otlp': sample, 'heartbeat': None, 'log_fields_dropped': None}
+        monkeypatch.setattr(scrape, '_request', lambda p, msg, answer=answer: answer)
         data = scrape.render('vmp', 'worker', SystemDService('test'), '/fixture').decode()
         assert ('vmp_telemetry_export_dropped_total{worker="worker",exporter="relay_otlp"} 1' in data) == expected
         assert ('vmp_telemetry_export_sent_total{worker="worker",exporter="relay_otlp"} 22' in data) == expected
@@ -68,3 +73,62 @@ def test_relay_diagnostics_emit_each_family_once_without_worker_health(monkeypat
     assert 'vmp_telemetry_export_dropped_total{worker="worker",exporter="relay_otlp"} 1\n' in data
     assert 'vmp_log_fields_dropped_total{worker="worker",component="seceng-relay"} 4\n' in data
     assert all(f'worker_{metric}' not in data for metric in ('info', 'preflight_ok', 'last_poll', 'dependency_ready'))
+
+
+def test_an_otlp_only_reply_is_no_longer_read_as_export_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The export_counts fallback is cut: no relay ever shipped with it."""
+    monkeypatch.setattr(SystemDService, 'restart_count', lambda _: 0)
+    monkeypatch.setattr(scrape, '_relay_snapshot', lambda _: (dict.fromkeys(scrape._OUTCOMES, 0), None))
+    sent = []
+
+    def request(path: str, message: bytes) -> dict[str, object]:
+        sent.append(message)
+        return {'ok': True, 'otlp': [5, 0]}
+
+    monkeypatch.setattr(scrape, '_request', request)
+    data = scrape.render('vmp', 'worker', SystemDService('test'), '/fixture').decode()
+    assert 'vmp_relay_up{worker="worker"} 1' in data and 'telemetry_export' not in data
+    assert sent == [b'{"op":"export_diagnostics"}\n']
+
+
+@pytest.mark.parametrize('behaviour', ['refuses', 'silent', 'garbage', 'absent'])
+def test_a_relay_speaking_neither_op_gives_no_relay_metrics_and_never_hangs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, behaviour: str
+) -> None:
+    """An older release's own relay on the configured socket."""
+    monkeypatch.setattr(SystemDService, 'restart_count', lambda _: 1)
+    path = tmp_path / 'r.sock'
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stop = threading.Event()
+    if behaviour != 'absent':
+        server.bind(str(path))
+        server.listen()
+        server.settimeout(0.05)
+
+        def serve() -> None:
+            while not stop.is_set():
+                try:
+                    connection, _ = server.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    connection.recv(1024)
+                    if behaviour == 'refuses':
+                        connection.sendall(b'{"ok":false,"error":"invalid request"}\n')
+                    elif behaviour == 'garbage':
+                        connection.sendall(b'HTTP/1.1 400 Bad Request\r\n\r\n')
+                    else:
+                        stop.wait(3)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+    started = time.monotonic()
+    try:
+        data = scrape.render('vmp', 'worker', SystemDService('test'), str(path)).decode()
+    finally:
+        stop.set()
+        server.close()
+    assert time.monotonic() - started < 3
+    assert 'vmp_relay_up{worker="worker"} 0' in data
+    assert 'relay_calls' not in data and 'telemetry_export' not in data
+    assert 'vmp_worker_restarts_total{worker="worker"} 1' in data
