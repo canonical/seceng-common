@@ -165,7 +165,7 @@ def test_only_the_fields_vmp_accepts_are_sent_in_the_shape_it_requires(monkeypat
         "dependencies": {"temporal": True, "bad name": False},
         "last_error_class": "_PrivateError",
         "last_step_outcome": "success",
-        "unchecked_polls": ["queue"],
+        "unchecked_polls": ["queue", "_private-queue", "queue"],
         "prompt": "private fixture content",
     }
     reporter = HeartbeatReporter(ENDPOINT, "dummy-token", lambda: snapshot, interval_seconds=120.0)
@@ -179,6 +179,7 @@ def test_only_the_fields_vmp_accepts_are_sent_in_the_shape_it_requires(monkeypat
             "version": "1.2",
             "git_sha": None,
             "task_queues": ["queue", "Other"],
+            "unchecked_polls": ["Other", "queue"],
             "last_polls": {"queue": "2026-01-01T00:00:00+00:00", "Other": None},
             "in_flight": 2,
             "preflight_ok": True,
@@ -188,6 +189,38 @@ def test_only_the_fields_vmp_accepts_are_sent_in_the_shape_it_requires(monkeypat
             "expected_interval_seconds": 120,
         }
     ]
+
+
+def test_a_queue_temporal_will_not_describe_reaches_vmp_until_it_can_be_read(monkeypatch):
+    from seceng_common.temporal_health import ActivityTracker
+
+    tracker = ActivityTracker()
+    snapshot = {"worker": "fixture", "unit": "fixture/0", "preflight_ok": True}
+    reporter = HeartbeatReporter(
+        ENDPOINT, "dummy-token", lambda: {**snapshot, **tracker.snapshot()}
+    )
+    calls = []
+    monkeypatch.setattr(reporter._opener, "open", _accepting(calls))
+    assert tracker.record_poll_unchecked("queue")
+    assert reporter.send_once()
+    tracker.clear_poll_unchecked("queue")
+    assert reporter.send_once()
+    assert calls[0]["unchecked_polls"] == ["queue"]
+    # Left out once readable: VMP takes an absent field as none and clears its record.
+    assert "unchecked_polls" not in calls[1]
+
+
+@pytest.mark.parametrize("unchecked", [["q"] * 33, "queue", {"queue": True}])
+def test_an_unchecked_list_vmp_would_refuse_is_a_local_failure(monkeypatch, unchecked):
+    reporter = HeartbeatReporter(
+        ENDPOINT,
+        "dummy-token",
+        lambda: {"worker": "fixture", "unit": "fixture/0", "unchecked_polls": unchecked},
+    )
+    calls = []
+    monkeypatch.setattr(reporter._opener, "open", _accepting(calls))
+    assert not reporter.send_once()
+    assert calls == [] and reporter.reachable() is not False
 
 
 @pytest.mark.parametrize("interval", [0.5, 0, -1, float("inf"), True, 604801])

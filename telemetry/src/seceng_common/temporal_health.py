@@ -168,7 +168,7 @@ class ActivityTracker(Interceptor):
             if self._last_step_outcome is not None:
                 result["last_step_outcome"] = self._last_step_outcome
             if self._unchecked_polls:
-                # For the local health file only; the heartbeat leaves it out.
+                # Left out once every queue's polls can be read: VMP then clears it.
                 result[UNCHECKED_POLLS] = sorted(self._unchecked_polls)
             return result
 

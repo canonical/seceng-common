@@ -136,7 +136,7 @@ def test_every_task_type_must_show_a_poll():
         _observe(_Client(_pollers("unit-0")), tracker, task_types=())
 
 
-def test_the_health_file_lists_it_and_the_heartbeat_leaves_it_out(tmp_path, monkeypatch):
+def test_the_health_file_and_the_heartbeat_both_name_it(tmp_path, monkeypatch):
     tracker = ActivityTracker()
     _observe(_Client(_refusal(RPCStatusCode.PERMISSION_DENIED)), tracker)
 
@@ -157,12 +157,13 @@ def test_the_health_file_lists_it_and_the_heartbeat_leaves_it_out(tmp_path, monk
 
     monkeypatch.setattr(reporter._opener, "open", open_request)
     assert reporter.send_once()
-    # The VMP API's heartbeat has no such field and refuses unknown ones.
+    # The VMP API accepts the field from its first release that serves this route.
     assert sent == [
         {
             "worker": "fixture",
             "preflight_ok": True,
             "dependencies": {},
+            "unchecked_polls": [QUEUE],
             "in_flight": 0,
             "last_error_class": None,
             "expected_interval_seconds": 60,

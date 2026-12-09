@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from seceng_common.export_metrics import exports
-from seceng_common.health import STEP_OUTCOMES
+from seceng_common.health import STEP_OUTCOMES, UNCHECKED_POLLS
 from seceng_common.names import name_or_other
 from seceng_common.no_proxy import opener_for
 from seceng_common.vmp_http import NoRedirect, checked_endpoint, checked_token
@@ -59,10 +59,11 @@ def heartbeat_body(snapshot: Mapping[str, Any], interval_seconds: int) -> dict[s
     """The fields of a snapshot VMP's heartbeat accepts, in the shape it requires.
 
     This is the one list of what is sent: VMP refuses a heartbeat with any
-    other field, so a worker-local key such as ``unchecked_polls`` stays in the
-    local health file. A name the shared grammar refuses is sent as ``Other``,
-    like everywhere else; an empty ``git_sha`` is sent as absent. Required
-    fields are left to VMP, which answers a missing one with a refusal.
+    other field. A name the shared grammar refuses is sent as ``Other``, like
+    everywhere else; an empty ``git_sha`` is sent as absent. Required fields
+    are left to VMP, which answers a missing one with a refusal. Without
+    ``unchecked_polls`` VMP takes every queue's polls as readable again, which
+    is what the snapshot's leaving it out means.
     """
     if not isinstance(snapshot, Mapping):
         raise _LocalError("invalid heartbeat snapshot")
@@ -88,6 +89,9 @@ def heartbeat_body(snapshot: Mapping[str, Any], interval_seconds: int) -> dict[s
         body["git_sha"] = None if sha is None else name_or_other(sha)
     if "task_queues" in snapshot:
         body["task_queues"] = _names(snapshot["task_queues"])
+    if UNCHECKED_POLLS in snapshot:
+        # Queues whose polls Temporal refused to show: VMP holds their poll alerts.
+        body[UNCHECKED_POLLS] = sorted(_names(snapshot[UNCHECKED_POLLS]))
     if "last_polls" in snapshot:
         polls = snapshot["last_polls"]
         if not isinstance(polls, Mapping) or len(polls) > _MAX_NAMES:
