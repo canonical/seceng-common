@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,12 @@ from seceng_common.names import error_class_name, name_or_other
 from seceng_common.step_debug import step_debug_scope
 
 logger = logging.getLogger(__name__)
+
+#: After Temporal refuses to show a queue's pollers, ask again only after this
+#: long, doubling per refusal up to the cap: the refusal is usually a standing
+#: permission, and every observation would otherwise repeat the denied call.
+DENIED_RETRY_SECONDS = 300.0
+DENIED_RETRY_MAX_SECONDS = 3600.0
 
 
 def _returned_outcome(result: Any) -> tuple[str | None, str | None]:
@@ -69,6 +76,9 @@ class ActivityTracker(Interceptor):
         self._last_step_outcome: str | None = None
         self._last_polls: dict[str, datetime] = {}
         self._unchecked_polls: set[str] = set()
+        # Per refused queue: when to ask Temporal again, and the current delay.
+        self._denied_retry: dict[str, tuple[float, float]] = {}
+        self._clock = time.monotonic
 
     def intercept_activity(self, next: ActivityInboundInterceptor) -> ActivityInboundInterceptor:
         return _TrackedActivity(next, self)
@@ -109,20 +119,40 @@ class ActivityTracker(Interceptor):
                 self._last_polls[queue] = value
 
     def record_poll_unchecked(self, queue: str) -> bool:
-        """Record that Temporal refused to show this queue's pollers; True if newly so."""
+        """Record that Temporal refused to show this queue's pollers; True if newly so.
+
+        Each refusal also postpones the next question for this queue
+        (:data:`DENIED_RETRY_SECONDS`, doubling up to :data:`DENIED_RETRY_MAX_SECONDS`).
+        """
         queue = name_or_other(queue)
         with self._lock:
+            if queue not in self._unchecked_polls and len(self._unchecked_polls) >= 32:
+                raise ValueError("too many queues")
+            _, previous = self._denied_retry.get(queue, (0.0, 0.0))
+            delay = (
+                DENIED_RETRY_SECONDS
+                if previous <= 0
+                else min(DENIED_RETRY_MAX_SECONDS, previous * 2)
+            )
+            self._denied_retry[queue] = (self._clock() + delay, delay)
             if queue in self._unchecked_polls:
                 return False
-            if len(self._unchecked_polls) >= 32:
-                raise ValueError("too many queues")
             self._unchecked_polls.add(queue)
             return True
 
     def clear_poll_unchecked(self, queue: str) -> None:
         """Forget an earlier refusal: the latest answer for this queue was not one."""
+        queue = name_or_other(queue)
         with self._lock:
-            self._unchecked_polls.discard(name_or_other(queue))
+            self._unchecked_polls.discard(queue)
+            self._denied_retry.pop(queue, None)
+
+    def poll_check_due(self, queue: str) -> bool:
+        """Whether to ask Temporal for this queue's pollers now, or wait out a refusal."""
+        queue = name_or_other(queue)
+        with self._lock:
+            retry = self._denied_retry.get(queue)
+            return retry is None or self._clock() >= retry[0]
 
     def snapshot(self) -> dict[str, Any]:
         """Return only content-free fields accepted by the VMP API."""
@@ -183,12 +213,15 @@ async def observe_polls(
 
     Only a PERMISSION_DENIED answer to DescribeTaskQueue leaves the queue
     unchecked, and the charm then reports the unit Active on its other checks.
-    An answer without this identity's poller records nothing, so the unit
-    waits; any other failure is raised for the caller and records nothing.
-    Either one ends an earlier refusal.
+    After a refusal the queue stays unchecked without asking again until its
+    retry time (:meth:`ActivityTracker.poll_check_due`). An answer without this
+    identity's poller records nothing, so the unit waits; any other failure is
+    raised for the caller and records nothing. Either one ends an earlier refusal.
     """
     if not task_types:
         raise ValueError("no Temporal task type")
+    if not tracker.poll_check_due(queue):
+        return
     denied = False
     try:
         polls = [await last_poller_access(client, queue, task_type=kind) for kind in task_types]
@@ -199,7 +232,10 @@ async def observe_polls(
         if tracker.record_poll_unchecked(queue):
             logger.warning(
                 "Task queue polls cannot be read; the queue poll is unchecked",
-                extra={"error.class": type(exc).__name__},
+                extra={
+                    "error.class": type(exc).__name__,
+                    "temporal.task_queue": name_or_other(queue),
+                },
             )
         return
     finally:

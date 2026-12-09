@@ -34,6 +34,7 @@ IDENTIFIERS = frozenset(
         "temporal.workflow_id",
         "temporal.run_id",
         "temporal.activity_id",
+        "temporal.task_queue",
         "worker.name",
         "worker.version",
         "worker.git_sha",

@@ -14,7 +14,12 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from seceng_common.health import LocalHealthReporter
 from seceng_common.heartbeat import HeartbeatReporter
-from seceng_common.temporal_health import ActivityTracker, observe_polls
+from seceng_common.temporal_health import (
+    DENIED_RETRY_MAX_SECONDS,
+    DENIED_RETRY_SECONDS,
+    ActivityTracker,
+    observe_polls,
+)
 
 QUEUE = "patch-pipeline-orchestrator"
 NOW = datetime.now(UTC).replace(microsecond=0)
@@ -53,6 +58,13 @@ def _refusal(status: RPCStatusCode) -> RPCError:
 
 def _observe(client, tracker, **kwargs):
     asyncio.run(observe_polls(client, tracker, QUEUE, **kwargs))
+
+
+def _clocked():
+    """A tracker whose monotonic clock the test moves by hand."""
+    tracker, clock = ActivityTracker(), [1000.0]
+    tracker._clock = lambda: clock[0]
+    return tracker, clock
 
 
 def test_a_refused_describe_leaves_the_poll_unchecked_and_logs_once(caplog):
@@ -98,8 +110,9 @@ def test_other_failures_raise_and_are_never_unchecked(failure):
     ids=["polled", "no-poller", "unavailable"],
 )
 def test_any_later_answer_but_a_refusal_ends_the_unchecked_state(later):
-    tracker = ActivityTracker()
+    tracker, clock = _clocked()
     _observe(_Client(_refusal(RPCStatusCode.PERMISSION_DENIED)), tracker)
+    clock[0] += DENIED_RETRY_SECONDS
     with pytest.raises(RPCError) if isinstance(later, RPCError) else _nothing():
         _observe(_Client(later), tracker)
     assert "unchecked_polls" not in tracker.snapshot()
@@ -176,3 +189,48 @@ def test_an_unchecked_queue_with_an_odd_name_is_written_as_other(tmp_path):
         path, preflight_ok=True, dependencies={}, unchecked_polls=["bad queue", 1, "q"]
     )
     assert json.loads(path.read_text())["unchecked_polls"] == ["Other", "q"]
+
+
+def test_the_unchecked_warning_names_the_queue_and_reaches_the_operational_log(caplog):
+    from seceng_common.schema import operational_attributes
+    from seceng_common.scrubber import Scrubber
+
+    with caplog.at_level(logging.WARNING, logger="seceng_common.temporal_health"):
+        _observe(_Client(_refusal(RPCStatusCode.PERMISSION_DENIED)), ActivityTracker())
+    (record,) = caplog.records
+    assert record.__dict__["temporal.task_queue"] == QUEUE
+    kept, dropped = operational_attributes({"temporal.task_queue": QUEUE}, Scrubber())
+    assert kept["temporal.task_queue"] == QUEUE and dropped == 0
+
+
+def test_a_refused_queue_is_asked_again_only_after_a_growing_backoff():
+    tracker, clock = _clocked()
+    client = _Client(_refusal(RPCStatusCode.PERMISSION_DENIED))
+    _observe(client, tracker)
+    # The workers observe every minute; a standing refusal is not asked again each time.
+    for _ in range(4):
+        clock[0] += 60
+        _observe(client, tracker)
+    assert len(client.calls) == 1 and tracker.snapshot()["unchecked_polls"] == [QUEUE]
+    delays = []
+    for _ in range(6):
+        start, before = clock[0], len(client.calls)
+        while len(client.calls) == before:
+            clock[0] += 60
+            _observe(client, tracker)
+        delays.append(clock[0] - start)
+    # Measured from the last observation: 300 s, then doubling up to the hour cap.
+    assert delays == [60, 600, 1200, 2400, 3600, 3600]
+    assert DENIED_RETRY_SECONDS == 300 and DENIED_RETRY_MAX_SECONDS == 3600
+    assert tracker.snapshot()["unchecked_polls"] == [QUEUE]
+
+
+def test_an_answer_after_the_backoff_ends_it_and_the_next_observation_asks_at_once():
+    tracker, clock = _clocked()
+    client = _Client(_refusal(RPCStatusCode.PERMISSION_DENIED), _pollers("unit-0"))
+    _observe(client, tracker)
+    clock[0] += DENIED_RETRY_SECONDS
+    _observe(client, tracker)
+    assert "unchecked_polls" not in tracker.snapshot() and len(client.calls) == 2
+    _observe(client, tracker)
+    assert len(client.calls) == 3
