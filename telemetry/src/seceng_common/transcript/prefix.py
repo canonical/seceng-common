@@ -60,8 +60,15 @@ class PrefixEncoder:
         seq: int,
         messages: list[Any],
         persist: Callable[[dict[str, Any]], None],
+        *,
+        owned: bool = False,
     ) -> dict[str, Any]:
-        """Persist the encoded record before making it a future prefix."""
+        """Persist the encoded record before making it a future prefix.
+
+        ``owned`` says the caller gives ``messages`` up, and neither keeps nor
+        changes what ``persist`` receives: the record is then not copied,
+        which saves two copies of a history the size of the parsed request.
+        """
         if type(seq) is not int or seq < 0:
             raise ValueError("sequence must be a nonnegative integer")
         if not isinstance(conversation, str) or not isinstance(messages, list):
@@ -92,11 +99,11 @@ class PrefixEncoder:
                 "seq": seq,
                 "prefix_seq": prefix_seq,
                 "prefix_len": prefix_len,
-                "messages": deepcopy(clean[prefix_len:]),
+                "messages": clean[prefix_len:] if owned else deepcopy(clean[prefix_len:]),
             }
             # A dropped record cannot become a reference: readers could never
             # reconstruct a later request pointing at it.
-            persist(deepcopy(record))
+            persist(record if owned else deepcopy(record))
             if clean:
                 previous.append((seq, len(clean), chain[-1]))
             self._previous[name] = previous

@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 from seceng_common.relay import spool as spool_module
 from seceng_common.relay.async_spool import DEFAULT_QUEUED_BYTES, AsyncRelaySpool
+from seceng_common.relay.http import SMALL_PARSE_BYTES
 from seceng_common.relay.spool import RelaySpool
 from seceng_common.scrubber import Scrubber
 
@@ -109,23 +111,46 @@ class AsyncRelaySpoolTests(unittest.TestCase):
             self.assertEqual(recorder.dropped, 0)
         self.assertEqual(DEFAULT_QUEUED_BYTES, 64 * 1024 * 1024)
 
-    def test_a_built_record_is_charged_its_stated_size(self):
+    def test_the_writer_parses_a_large_record_inside_a_slot_and_a_small_one_without(self):
+        # The relay's host parse slots: a large record waits for one rather than
+        # being dropped, and a small one is written without one.
+        lock, held, inside = threading.Lock(), [], []
+
+        @contextmanager
+        def slot():
+            with lock:
+                held.append(True)
+                try:
+                    yield
+                finally:
+                    held.pop()
+
+        append = RelaySpool.append
+
+        def noted(spool, record, *, sync=True):
+            inside.append(bool(held))
+            return append(spool, record, sync=sync)
+
+        large = json.dumps({"id": 2, "pad": "x" * SMALL_PARSE_BYTES}).encode()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "spool"
-            spool = RelaySpool(path, Scrubber(), max_record_bytes=1024)
-            entered, release = threading.Event(), threading.Event()
-            with _blocked(spool, entered, release):
-                recorder = AsyncRelaySpool(spool, max_record_bytes=1024, max_queued_bytes=100)
-                self.assertTrue(recorder.submit_record({"id": 1}, 10))
-                self.assertTrue(entered.wait(5))
-                self.assertTrue(recorder.submit_record({"id": 2}, 80))
-                self.assertFalse(recorder.submit_record({"id": 3}, 20))
-                self.assertTrue(recorder.submit_record({"id": 4}))  # sized by serialising
-                self.assertFalse(recorder.submit_record({"id": 5}, -1))
-                release.set()
+            spool = RelaySpool(path, Scrubber(), max_record_bytes=1 << 20)
+            with patch.object(RelaySpool, "append", noted):
+                with lock:
+                    recorder = AsyncRelaySpool(spool, max_record_bytes=1 << 20, record_slot=slot)
+                    for value in range(2):
+                        self.assertTrue(recorder.submit(json.dumps({"id": value}).encode()))
+                    self.assertTrue(recorder.submit(large))
+                    deadline = time.monotonic() + 5
+                    while len(inside) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    time.sleep(0.2)
+                    self.assertEqual(inside, [False, False])
                 self.assertTrue(recorder.close(5))
+            self.assertEqual(inside, [False, False, True])
+            self.assertEqual(recorder.dropped, 0)
             self.assertEqual(
-                [json.loads(line)["id"] for line in path.read_text().splitlines()], [1, 2, 4]
+                [json.loads(line)["id"] for line in path.read_text().splitlines()], [0, 1, 2]
             )
 
     def test_a_cut_closes_the_spool_behind_what_was_written_for_its_owner_to_claim(self):
@@ -156,6 +181,42 @@ class AsyncRelaySpoolTests(unittest.TestCase):
                 if late:
                     self.assertEqual(json.loads(late_path.read_text())["id"], 3)
                 self.assertEqual((late_path.exists(), recorder.dropped), (late, int(not late)))
+
+    def test_a_cut_lands_at_what_is_written_never_behind_the_queue(self):
+        # A busy host: the third record waits for a parse slot. The cut does not wait for it.
+        gate, entered = threading.Event(), []
+
+        @contextmanager
+        def slot():
+            entered.append(True)
+            if len(entered) == 3:
+                gate.wait(30)
+            yield
+
+        with tempfile.TemporaryDirectory() as directory:
+            path, late_path = Path(directory) / "box.jsonl", Path(directory) / "box.late.jsonl"
+            recorder = AsyncRelaySpool(
+                RelaySpool(path, Scrubber(), max_record_bytes=1 << 20),
+                max_record_bytes=1 << 20,
+                record_slot=slot,
+                late_spool=partial(RelaySpool, late_path, Scrubber(), max_record_bytes=1 << 20),
+            )
+            for value in range(3):
+                record = {"id": value, "pad": "x" * SMALL_PARSE_BYTES}
+                self.assertTrue(recorder.submit(json.dumps(record).encode()))
+            self.assertFalse(recorder.wait_written(0.5))
+            started = time.monotonic()
+            self.assertTrue(recorder.cut(5))
+            self.assertLess(time.monotonic() - started, 0.5)
+            # Closed and unlocked behind the two written; the third goes beside it.
+            with path.open("rb") as stream:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.assertEqual(
+                [json.loads(line)["id"] for line in path.read_text().splitlines()], [0, 1]
+            )
+            gate.set()
+            self.assertTrue(recorder.close(5))
+            self.assertEqual(json.loads(late_path.read_text())["id"], 2)
 
     def test_a_cut_waits_for_the_record_in_hand_and_not_for_the_queue(self):
         append, writing = RelaySpool.append, threading.Event()

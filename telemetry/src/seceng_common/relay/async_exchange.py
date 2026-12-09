@@ -108,11 +108,15 @@ class AsyncRelayExchange:
                 self._queue.put_nowait(_STOP)
 
     def _run(self) -> None:
+        exchange: RelayExchange | None = None
         try:
             exchange = RelayExchange(self._request, **self._options)
             # The parsed request is no longer needed here once the exchange has it.
             self._request = b""
             while (chunk := self._queue.get()) is not _STOP:
+                if self._dropped:
+                    # Lost already: it holds nothing, and none of the budget, from here on.
+                    exchange.discard()
                 exchange.feed(chunk)
             with self._lock:
                 dropped, status, error = self._dropped, self._status, self._error
@@ -127,6 +131,9 @@ class AsyncRelayExchange:
         except Exception:
             self._result = False
         finally:
+            if exchange is not None:
+                with suppress(Exception):
+                    exchange.discard()
             if self._on_complete is not None:
                 with suppress(Exception):
                     self._on_complete(self._result)

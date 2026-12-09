@@ -3,6 +3,8 @@
 import json
 import socket
 import threading
+import uuid
+from contextlib import ExitStack
 from decimal import Decimal
 
 import httpx
@@ -73,6 +75,7 @@ def test_stream_is_forwarded_while_observer_records_scrubbed_exact_cost(tmp_path
         b'"cost":0.000000000123456789}}\n\n'
         b"data: [DONE]\n\n"
     )
+    sent = b'{"model":"m","messages":[{"role":"user","content":"host-secret"}]}'
 
     def upstream(request):
         requests.append(request)
@@ -82,7 +85,7 @@ def test_stream_is_forwarded_while_observer_records_scrubbed_exact_cost(tmp_path
             content=iter([wire]),
         )
 
-    def factory(_method, _target, body, _response, observed_at, started):
+    def factory(_method, _target, body, _response, observed_at, started, _api):
         class Observer:
             exchange = None
 
@@ -120,14 +123,12 @@ def test_stream_is_forwarded_while_observer_records_scrubbed_exact_cost(tmp_path
         api_key="host-secret", transport=httpx.MockTransport(upstream), observer_factory=factory
     ) as path:
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as client:
-            response = client.post(
-                "http://relay.invalid/api/v1/chat/completions",
-                content=b'{"model":"m","messages":[{"role":"user","content":"host-secret"}]}',
-            )
+            response = client.post("http://relay.invalid/api/v1/chat/completions", content=sent)
             assert response.content == wire
         assert done.wait(3)
     assert len(exchanges) == 1 and exchanges[0].close(3) and sink.close(3)
-    assert json.loads(requests[0].content)["usage"]["include"] is True
+    # Forwarded as sent: the provider reports the cost without being asked.
+    assert requests[0].content == sent
     raw = (tmp_path / "sandbox.jsonl").read_text()
     record = json.loads(raw, parse_float=Decimal)
     assert record["payload"]["generation_id"] == "header-id"
@@ -167,38 +168,92 @@ def _post(target, body=b'{"model":"m","messages":[]}', headers=b""):
     )
 
 
+def _capture(tmp_path, *, max_request_bytes=8192):
+    from seceng_common.relay.capture import RelayCapture
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    step_uid = str(uuid.uuid4())
+    (root / step_uid).mkdir(mode=0o700)
+    spool = RelaySpool(
+        root / step_uid / "box.jsonl", Scrubber(["host-secret"]), max_record_bytes=1 << 20
+    )
+    sink = AsyncRelaySpool(spool, max_record_bytes=1 << 20)
+    capture = RelayCapture(
+        sink,
+        role="reviewer",
+        conversation="review",
+        key_name="dev",
+        attempt=1,
+        max_active=4,
+        queue_size=8,
+        max_chunk_bytes=1 << 20,
+        max_request_bytes=max_request_bytes,
+        max_response_bytes=1 << 20,
+        max_event_bytes=1 << 20,
+    )
+    return root, step_uid, capture
+
+
+def _recorded(root, step_uid):
+    from seceng_common.relay.merge import read_spools
+
+    with read_spools(
+        root, step_uid, ["box.jsonl"], max_total_bytes=1 << 22, max_record_bytes=1 << 20
+    ) as records:
+        return [record.payload for record in records]
+
+
+_CHAT = b'{"model":"m","messages":[{"role":"user","content":"private prompt"}]}'
+_CHAT_ANSWER = b'{"id":"gen-1","model":"m","choices":[],"usage":{"cost":0.25,"prompt_tokens":3}}'
+
+
 @pytest.mark.parametrize(
     "target",
     [
+        # mpurg's three probes, then the spellings a provider may also serve.
         b"/api/v1/./chat/completions",
         b"/api/v1/x/../chat/completions",
         b"/api/v1/chat/completion%73",
         b"/api/v1//chat/completions",
-        b"/api/v1/chat/completions/.",
+        b"/api/v1/chat/completions/",
+        b"/API/v1/Chat/Completions",
+        b"/api/v1/chat;v=1/completions;x",
     ],
 )
-def test_a_target_the_relay_would_normalise_is_refused_not_forwarded_unrecorded(target):
-    seen, observed = [], []
-
-    def factory(*args):
-        observed.append(args)
+def test_a_disguised_chat_call_is_forwarded_and_recorded_as_a_chat_call(tmp_path, target):
+    root, step_uid, capture = _capture(tmp_path)
+    seen = []
 
     def upstream(request):
         seen.append(request)
-        return httpx.Response(200, content=b"{}")
+        return httpx.Response(
+            200, headers={"content-type": "application/json"}, content=iter([_CHAT_ANSWER])
+        )
 
     with model_relay(
-        api_key="host-secret", transport=httpx.MockTransport(upstream), observer_factory=factory
+        api_key="host-secret",
+        transport=httpx.MockTransport(upstream),
+        observer_factory=capture,
+        observer_drain_timeout=3,
     ) as path:
-        assert b" 400 " in _raw(path, _post(target))
-    assert seen == [] and observed == []
+        assert b" 200 " in _raw(path, _post(target, _CHAT))
+    (request,) = seen
+    assert request.headers["authorization"] == "Bearer host-secret"
+    result = capture.close(3)
+    records = _recorded(root, step_uid)
+    assert result.observed == len(records) == 1 and result.dropped == 0
+    (payload,) = records
+    assert payload["request_format"] == "chat" and "content_recorded" not in payload
+    assert payload["messages"] == [{"role": "user", "content": "private prompt"}]
+    assert payload["cost_usd"] == Decimal("0.25") and payload["generation_id"] == "gen-1"
 
 
-def test_the_observer_is_given_the_canonical_path_it_was_chosen_for():
+def test_every_forwarded_request_reaches_the_observer_with_its_kind():
     observed = []
 
-    def factory(method, target, *_rest):
-        observed.append((method, target))
+    def factory(method, path, *_rest):
+        observed.append((method, path, _rest[-1]))
 
     with model_relay(
         api_key="host-secret",
@@ -207,7 +262,75 @@ def test_the_observer_is_given_the_canonical_path_it_was_chosen_for():
     ) as path:
         assert b" 200 " in _raw(path, _post(b"/api/v1/responses?x=1"))
         assert b" 200 " in _raw(path, b"GET /api/v1/models HTTP/1.1\r\nConnection: close\r\n\r\n")
-    assert observed == [("POST", "/api/v1/responses")]
+        assert b" 200 " in _raw(path, _post(b"/api/v1/completions"))
+        assert b" 200 " in _raw(
+            path, b"GET /api/v1/chat/completions HTTP/1.1\r\nConnection: close\r\n\r\n"
+        )
+    assert observed == [
+        ("POST", "/api/v1/responses", "responses"),
+        ("GET", "/api/v1/models", "other"),
+        ("POST", "/api/v1/completions", "other"),
+        ("GET", "/api/v1/chat/completions", "other"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("request_bytes", "answer", "headers", "cost"),
+    [
+        (
+            _post(
+                b"/api/v1/completions?api_key=private", b'{"model":"m","prompt":"private prompt"}'
+            ),
+            b'{"id":"gen-2","model":"m","choices":[{"text":"private answer"}],'
+            b'"usage":{"prompt_tokens":5,"completion_tokens":2,"cost":0.5}}',
+            {"content-type": "application/json"},
+            Decimal("0.5"),
+        ),
+        (
+            _post(b"/api/v1/completions", b'{"model":"m","prompt":"private prompt","stream":true}'),
+            b'data: {"id":"gen-3","choices":[{"text":"private answer"}]}\n\n'
+            b'data: {"id":"gen-3","model":"m","choices":[],"usage":{"prompt_tokens":5,"cost":0.75}}'
+            b"\n\ndata: [DONE]\n\n",
+            {"content-type": "text/event-stream"},
+            Decimal("0.75"),
+        ),
+        (
+            b"GET /api/v1/models?filter=private HTTP/1.1\r\nConnection: close\r\n\r\n",
+            b'{"data":[{"id":"private-model","description":"private answer"}]}',
+            {"content-type": "application/json"},
+            None,
+        ),
+    ],
+    ids=["json-completion", "sse-completion", "models"],
+)
+def test_any_other_endpoint_gets_a_counted_short_record_with_its_cost_and_no_content(
+    tmp_path, request_bytes, answer, headers, cost
+):
+    root, step_uid, capture = _capture(tmp_path)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, headers=headers, content=iter([answer]))
+    )
+    with model_relay(
+        api_key="host-secret",
+        transport=transport,
+        observer_factory=capture,
+        observer_drain_timeout=3,
+    ) as path:
+        assert b" 200 " in _raw(path, request_bytes)
+    result = capture.close(3)
+    records = _recorded(root, step_uid)
+    assert result.observed == len(records) == 1 and result.dropped == 0
+    (payload,) = records
+    method = request_bytes.split(b" ", 1)[0].decode()
+    assert payload["request_format"] == "other" and payload["content_recorded"] is False
+    assert payload["method"] == method and payload["status_code"] == 200
+    assert payload["path"] in {"/api/v1/completions", "/api/v1/models"}
+    assert payload["response_bytes"] == len(answer)
+    assert payload["request_bytes"] == len(request_bytes.split(b"\r\n\r\n", 1)[1])
+    assert payload["messages"] == [] and payload["response"] is None
+    assert payload["cost_usd"] == cost
+    # No request or response content, and no query values, ever reach the record.
+    assert "private" not in json.dumps(payload, default=str)
 
 
 @pytest.mark.parametrize(
@@ -261,34 +384,19 @@ def test_every_connection_header_names_hop_by_hop_headers():
     assert "x-first" not in request.headers and "x-secret" not in request.headers
 
 
-def test_a_body_too_large_to_parse_is_forwarded_unchanged_and_counted_as_dropped(tmp_path):
-    from seceng_common.relay.capture import RelayCapture
+def test_a_body_too_large_to_parse_is_forwarded_unchanged_and_recorded_briefly(tmp_path):
     from seceng_common.relay.http import MAX_PARSED_REQUEST_BYTES
 
-    root = tmp_path / "step"
-    root.mkdir(mode=0o700)
-    spool = RelaySpool(root / "box.jsonl", Scrubber(["host-secret"]), max_record_bytes=8192)
-    sink = AsyncRelaySpool(spool, max_record_bytes=8192)
-    capture = RelayCapture(
-        sink,
-        role="reviewer",
-        conversation="review",
-        key_name="dev",
-        attempt=1,
-        max_active=4,
-        queue_size=8,
-        max_chunk_bytes=8192,
-        max_request_bytes=32 * 1024 * 1024,
-        max_response_bytes=8192,
-        max_event_bytes=8192,
-    )
+    root, step_uid, capture = _capture(tmp_path, max_request_bytes=32 * 1024 * 1024)
     body = b'{"model":"m","messages":[' + b"{}," * (MAX_PARSED_REQUEST_BYTES // 3) + b"{}]}"
     assert len(body) > MAX_PARSED_REQUEST_BYTES
     seen = []
 
     def upstream(request):
         seen.append(request.read())
-        return httpx.Response(200, content=b"{}")
+        return httpx.Response(
+            200, headers={"content-type": "application/json"}, content=iter([_CHAT_ANSWER])
+        )
 
     with model_relay(
         api_key="host-secret",
@@ -300,39 +408,51 @@ def test_a_body_too_large_to_parse_is_forwarded_unchanged_and_counted_as_dropped
     # Not parsed to ask for billed usage, and not parsed by the recorder.
     assert seen == [body]
     result = capture.close(3)
-    assert result.observed == 1 and result.dropped == 1
+    (payload,) = _recorded(root, step_uid)
+    assert result.observed == 1 and result.dropped == 0
+    assert payload["request_format"] == "chat" and payload["content_recorded"] is False
+    assert payload["request_bytes"] == len(body) and payload["cost_usd"] == Decimal("0.25")
 
 
 def test_one_host_budget_bounds_every_listener_together():
     from seceng_common.relay.http import HostBudget
 
-    entered, release = threading.Event(), threading.Event()
+    entered, release = threading.Semaphore(0), threading.Event()
 
     def upstream(request):
         if request.url.path == "/api/v1/slow":
-            entered.set()
+            entered.release()
             assert release.wait(5)
         return httpx.Response(200, content=b"{}")
 
-    budget = HostBudget(max_connections=4, max_body_bytes=100)
+    # Each listener may hold a quarter of the 400 bytes; four together hold 320.
+    budget = HostBudget(max_connections=8, max_body_bytes=400)
     transport = httpx.MockTransport(upstream)
-    with (
-        model_relay(api_key="k", transport=transport, budget=budget) as first,
-        model_relay(api_key="k", transport=transport, budget=budget) as second,
-    ):
-        held = threading.Thread(target=_raw, args=(first, _post(b"/api/v1/slow", b"x" * 80)))
-        held.start()
+    with ExitStack() as stack:
+        *holders, last = (
+            stack.enter_context(model_relay(api_key="k", transport=transport, budget=budget))
+            for _ in range(5)
+        )
+        held = [
+            threading.Thread(target=_raw, args=(path, _post(b"/api/v1/slow", b"x" * 80)))
+            for path in holders
+        ]
+        for thread in held:
+            thread.start()
         try:
-            assert entered.wait(5)
-            # The other listener has its own connection slots, but not its own bytes.
-            assert b" 503 " in _raw(second, _post(b"/api/v1/models", b"y" * 50))
-            assert b" 200 " in _raw(second, _post(b"/api/v1/models", b"y" * 20))
+            for _ in held:
+                assert entered.acquire(timeout=5)
+            # The last listener has its own connection slots and share, but not its own bytes.
+            assert b" 503 " in _raw(last, _post(b"/api/v1/models", b"y" * 90))
+            assert b" 200 " in _raw(last, _post(b"/api/v1/models", b"y" * 20))
         finally:
             release.set()
-            held.join(5)
-        assert b" 200 " in _raw(second, _post(b"/api/v1/models", b"y" * 50))
+            for thread in held:
+                thread.join(5)
+        assert b" 200 " in _raw(last, _post(b"/api/v1/models", b"y" * 90))
+    assert budget.counts()["listener_refusals"] == 0
     connections = HostBudget(max_connections=1, max_body_bytes=1000)
-    entered.clear()
+    entered = threading.Semaphore(0)
     release.clear()
     with (
         model_relay(api_key="k", transport=transport, budget=connections) as first,
@@ -341,7 +461,7 @@ def test_one_host_budget_bounds_every_listener_together():
         held = threading.Thread(target=_raw, args=(first, _post(b"/api/v1/slow")))
         held.start()
         try:
-            assert entered.wait(5)
+            assert entered.acquire(timeout=5)
             assert b" 503 " in _raw(second, _post(b"/api/v1/models"))
         finally:
             release.set()

@@ -19,8 +19,8 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import Any
 
 import httpx
 
@@ -28,7 +28,13 @@ from seceng_common.names import ATTRIBUTION as _ATTRIBUTION
 from seceng_common.relay.async_spool import AsyncRelaySpool
 from seceng_common.relay.capture import CaptureResult, RelayCapture
 from seceng_common.relay.fs import private_directory
-from seceng_common.relay.http import HostBudget, SpanFactory, model_relay
+from seceng_common.relay.http import (
+    SHED_COUNTS,
+    HostBudget,
+    SlotPriority,
+    SpanFactory,
+    model_relay,
+)
 from seceng_common.relay.merge import LATE_SUFFIX
 from seceng_common.relay.metrics import RelayMetrics
 from seceng_common.relay.spool import RelaySpool
@@ -85,9 +91,6 @@ class _UnavailableSpool(AsyncRelaySpool):
         with self._count_lock:
             self._count += 1
         return False
-
-    def submit_record(self, record: dict[str, Any], size: int | None = None) -> bool:
-        return self.submit(b"")
 
     def close(self, timeout: float | None) -> bool:
         return False
@@ -239,7 +242,8 @@ class RelayRegistry:
                     spool_path = directory / f"{sandbox}.jsonl"
                     if os.path.lexists(spool_path):
                         raise RegistrationError("relay spool already exists")
-                    sink = self._spool_sink(spool_path)
+                    priority = self._budget.priority() if self._budget is not None else None
+                    sink = self._spool_sink(spool_path, priority)
                 except OSError as exc:
                     if exc.errno not in {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO}:
                         raise
@@ -258,6 +262,8 @@ class RelayRegistry:
                         max_response_bytes=self._limits.max_response_bytes,
                         max_event_bytes=self._limits.max_event_bytes,
                         parent_span_id=parent_span_id,
+                        budget=self._budget,
+                        priority=priority,
                     )
                     span_factory = None
                     if self._span_builder is not None and parent is not None:
@@ -287,7 +293,7 @@ class RelayRegistry:
         with self._lock:
             return len(self._registrations)
 
-    def _spool_sink(self, path: Path) -> AsyncRelaySpool:
+    def _spool_sink(self, path: Path, priority: SlotPriority | None) -> AsyncRelaySpool:
         def open_spool(path: Path) -> RelaySpool:
             return RelaySpool(
                 path,
@@ -302,11 +308,20 @@ class RelayRegistry:
             return AsyncRelaySpool(
                 spool,
                 max_record_bytes=self._limits.max_record_bytes,
+                record_slot=partial(self._budget.record_slot, priority)
+                if self._budget is not None
+                else None,
                 late_spool=lambda: open_spool(path.with_name(path.stem + LATE_SUFFIX + ".jsonl")),
             )
         except Exception:
             spool.close()
             return _UnavailableSpool()
+
+    def load(self) -> dict[str, int]:
+        """What the host budget shed or degraded since the relay started; zero without one."""
+        if self._budget is None:
+            return dict.fromkeys(SHED_COUNTS, 0)
+        return self._budget.counts()
 
     def deregister(self, *, step_uid: str, sandbox: str) -> CaptureResult:
         """Stop a listener and drain its spool; retain the file for the worker.
@@ -323,6 +338,8 @@ class RelayRegistry:
         finished = False
         try:
             try:
+                # Its records go first from here: the drain must not wait for other boxes'.
+                entry.capture.prioritise()
                 entry.listener.__exit__(None, None, None)
             finally:
                 result = entry.capture.close(self._drain_timeout)

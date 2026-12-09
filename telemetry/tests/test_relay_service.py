@@ -108,24 +108,30 @@ def test_host_budget_and_spool_cap_are_optional_bounded_settings(tmp_path):
         dict(
             env,
             SECENG_RELAY_MAX_HOST_CONNECTIONS="32",
-            SECENG_RELAY_MAX_HOST_REQUEST_BYTES="67108864",
+            SECENG_RELAY_MEMORY_MAX_BYTES=str(4 * 1024**3),
             SECENG_RELAY_MAX_SPOOL_BYTES="1048576",
         )
     )
     assert tuned.max_host_connections == 32
-    assert tuned.max_host_request_bytes == 64 * 1024 * 1024
+    # An eighth of the memory limit: 512 MiB of 4 GiB.
+    assert tuned.max_host_request_bytes == 512 * 1024 * 1024
     assert tuned.limits.max_spool_bytes == 1024 * 1024
     for name in (
         "SECENG_RELAY_MAX_HOST_CONNECTIONS",
-        "SECENG_RELAY_MAX_HOST_REQUEST_BYTES",
+        "SECENG_RELAY_MEMORY_MAX_BYTES",
         "SECENG_RELAY_MAX_SPOOL_BYTES",
     ):
         for invalid in ("0", "-1", "1e3", ""):
             with pytest.raises(ServiceConfigError):
                 parse_config(dict(env, **{name: invalid}))
-    # Below one request at the relay's cap, the largest call could never be served.
-    with pytest.raises(ServiceConfigError):
-        parse_config(dict(env, SECENG_RELAY_MAX_HOST_REQUEST_BYTES=str(16 * 1024 * 1024 - 1)))
+    # The request budget is not set apart from the memory limit any more.
+    assert parse_config(dict(env, SECENG_RELAY_MAX_HOST_REQUEST_BYTES="1")) == config
+    # Two slots' work at the parse cap (800 MiB) and an eighth must fit in three quarters.
+    smallest = parse_config(dict(env, SECENG_RELAY_MEMORY_MAX_BYTES=str(1280 * 1024**2)))
+    assert smallest.max_host_request_bytes == 160 * 1024 * 1024
+    for too_small in (1279 * 1024**2, 1024**3, 1024**3 - 1):
+        with pytest.raises(ServiceConfigError):
+            parse_config(dict(env, SECENG_RELAY_MEMORY_MAX_BYTES=str(too_small)))
 
 
 def test_process_serves_control_sweeps_stale_spools_and_stops_on_sigterm(tmp_path, short_control):

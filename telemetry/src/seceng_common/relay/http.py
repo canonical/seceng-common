@@ -27,7 +27,8 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
+from urllib.parse import unquote
 
 import httpx
 
@@ -66,10 +67,56 @@ _POOL_TIMEOUT_SECONDS: Final[float] = 30.0
 # 413 is deliberately outside the box's replay ladder, because a retry
 # cannot make the request fit.
 _MAX_REQUEST_BODY_BYTES: Final[int] = 16 * 1024 * 1024
-# A body is parsed (to ask for billed usage, and by the recorder) only up to
-# this size: parsing peaks at about 40 bytes of memory per body byte and holds
-# the GIL. A larger model call is forwarded unchanged and its recording dropped.
+# The recorder parses a body only up to this size: parsing peaks at about 40
+# bytes of memory per body byte and holds the GIL. A larger model call is
+# recorded briefly. The relay never parses a request to forward it.
 MAX_PARSED_REQUEST_BYTES: Final[int] = 4 * 1024 * 1024
+#: Whole bodies parsed at once on the host, by every listener together: the
+#: recorder's parse of a call's request and response, of a large stream event,
+#: and the spool writer's parse of the record it writes.
+PARSE_SLOTS: Final[int] = 2
+#: How long the recorder waits for a parse slot before it records a call briefly.
+PARSE_WAIT_SECONDS: Final[float] = 30.0
+#: A call, stream event or record of at most this many bytes is parsed without
+#: a slot: at ``PARSE_EXPANSION`` it takes at most 6.4 MiB, and a listener
+#: observes at most its ``max_active`` calls at once.
+SMALL_PARSE_BYTES: Final[int] = 64 * 1024
+#: Peak memory of one slot's work, per byte of a body at the parse cap. The
+#: costliest is the spool writer's: the record parsed and its scrubbed copy, 94
+#: bytes a byte for a body of empty objects. A parse alone takes about 42.
+PARSE_EXPANSION: Final[int] = 100
+#: Memory a content-recorded stream's parsed events take, per byte of stream.
+#: Measured, chat deltas of a token take 5.6, Responses text deltas 4.2 and
+#: tool-call argument deltas 8.6; counted as 10. A stream's bytes are charged
+#: at this rate against its listener's share of the host byte budget as they
+#: arrive, so a box's long streams cannot take the memory that serves the
+#: other boxes.
+STREAM_EXPANSION: Final[int] = 10
+#: The default memory limit of the relay's unit, which its budgets derive from.
+DEFAULT_MEMORY_MAX_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
+#: One listener may hold at most this fraction of the host's request bytes, so
+#: one box cannot take the whole budget from the others: 64 MiB of 256.
+LISTENER_SHARE: Final[int] = 4
+
+
+def host_request_bytes(memory_max: int) -> int:
+    """The request bytes every listener may hold at once, for a relay limited to ``memory_max``.
+
+    An eighth of it, so that with every parse slot at work on a body at the
+    parse cap (``PARSE_SLOTS`` x ``PARSE_EXPANSION`` x
+    ``MAX_PARSED_REQUEST_BYTES``, 800 MiB) the bodies and the slots' work stay
+    under three quarters of the limit, where the unit's ``MemoryHigh`` starts
+    reclaiming. 2 GiB gives 256 MiB: 1056 MiB of 1536, which leaves the rest
+    to the interpreter, its threads and the recording queues.
+    """
+    budget = memory_max // 8
+    parsing = PARSE_SLOTS * PARSE_EXPANSION * MAX_PARSED_REQUEST_BYTES
+    # One request at the relay's cap must fit in a listener's share, or its 503 never ends.
+    if budget // LISTENER_SHARE < _MAX_REQUEST_BODY_BYTES or budget + parsing > memory_max * 3 // 4:
+        raise ValueError("relay memory limit too small for its budgets")
+    return budget
+
+
 #: The ``error_class`` an observer is finished with when the provider completed
 #: a call but the box hung up before receiving all of it.
 CLIENT_DISCONNECTED: Final[str] = "ClientDisconnected"
@@ -85,6 +132,13 @@ _CONTENT_LENGTH = re.compile(r"[0-9]{1,19}\Z")
 # on the upstream never touches the box socket, so the upstream read
 # timeout above is unaffected.
 _BOX_IO_TIMEOUT_SECONDS: Final[float] = 60.0
+# A request body must arrive whole within this long of the read starting,
+# however steadily it trickles in: a box sending a byte a minute would
+# otherwise hold its share of the host budget for good. A box on the
+# host's own socket sends 16 MiB in well under a second.
+_BODY_DEADLINE_SECONDS: Final[float] = 60.0
+# The most of a body read from the socket at once.
+_BODY_PIECE_BYTES: Final[int] = 1024 * 1024
 
 # Concurrent connections on one listener: headroom for a box's sessions,
 # each with one model request in flight.
@@ -92,19 +146,121 @@ _MAX_CONNECTIONS: Final[int] = 16
 
 
 class HostBudget:
-    """Connections and request-body bytes shared by every listener on the host.
+    """Connections, request-body bytes and body parses shared by every listener on the host.
 
     One box at its per-listener cap must not exhaust the process that serves
     every other box: a connection or a body over the host-wide budget is shed
-    with the same retryable 503.
+    with the same retryable 503, and so is a body that would take one
+    listener past ``listener_bytes``, a quarter of the bytes, while the other
+    listeners are served. A content-recorded stream's parsed events are
+    charged to the same bytes and share as they arrive
+    (``STREAM_EXPANSION``); one that would go past either keeps only its
+    usage from then on. At most ``parse_slots`` whole bodies over
+    ``SMALL_PARSE_BYTES`` are parsed at once; a recorder that waits
+    ``parse_wait`` seconds without a slot records its call briefly, with the
+    usage of a small response or event. No request waits for a slot to be
+    forwarded. A sandbox being deregistered goes first: once its
+    :class:`SlotPriority` is set, its parses and spool writes take the next
+    free slot ahead of every other waiter, so the records of its finished
+    calls are written before its drain ends. ``counts`` says how often each
+    happened.
     """
 
-    def __init__(self, *, max_connections: int, max_body_bytes: int) -> None:
-        if min(max_connections, max_body_bytes) <= 0:
+    def __init__(
+        self,
+        *,
+        max_connections: int,
+        max_body_bytes: int,
+        parse_slots: int = PARSE_SLOTS,
+        parse_wait: float = PARSE_WAIT_SECONDS,
+    ) -> None:
+        if min(max_connections, max_body_bytes, parse_slots) <= 0 or not parse_wait >= 0:
             raise ValueError("invalid relay host budget")
         self._lock = threading.Lock()
         self._connections = max_connections
         self._bytes = max_body_bytes
+        self.max_body_bytes = max_body_bytes
+        self.listener_bytes = max_body_bytes // LISTENER_SHARE
+        self._slots = threading.Condition()
+        self._free = parse_slots
+        # Waiters by the priority they wait under (None for none).
+        self._waiting: dict[SlotPriority | None, int] = {}
+        self._parse_wait = parse_wait
+        self._counts = dict.fromkeys(SHED_COUNTS, 0)
+
+    def priority(self) -> SlotPriority:
+        """A sandbox's place in the slot queue, ahead of every other box's once set."""
+        return SlotPriority(self)
+
+    def _prioritise(self, priority: SlotPriority) -> None:
+        with self._slots:
+            priority._set = True
+            # Its waiters, and the others they now go before, look again.
+            self._slots.notify_all()
+
+    def _take(self, timeout: float | None, priority: SlotPriority | None) -> bool:
+        """Take a slot within ``timeout`` (None: however long it takes); return whether one was."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        with self._slots:
+            self._waiting[priority] = self._waiting.get(priority, 0) + 1
+            try:
+                while not self._free or not (
+                    (priority is not None and priority._set)
+                    or not any(p is not None and p._set for p in self._waiting)
+                ):
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    self._slots.wait(remaining)
+                self._free -= 1
+                return True
+            finally:
+                if self._waiting[priority] == 1:
+                    del self._waiting[priority]
+                else:
+                    self._waiting[priority] -= 1
+                if priority is not None and priority._set:
+                    # The waiters it went before may take a slot again.
+                    self._slots.notify_all()
+
+    def _give(self) -> None:
+        with self._slots:
+            self._free += 1
+            self._slots.notify_all()
+
+    @contextmanager
+    def parsing(self, priority: SlotPriority | None = None) -> Iterator[bool]:
+        """Hold a parse slot for one whole-body parse; yield whether one was free in time."""
+        held = self._take(self._parse_wait, priority)
+        if not held:
+            self.count("parse_fallbacks")
+        try:
+            yield held
+        finally:
+            if held:
+                self._give()
+
+    @contextmanager
+    def record_slot(self, priority: SlotPriority | None = None) -> Iterator[None]:
+        """Hold a parse slot to write a recorded call, waiting as long as it takes.
+
+        Every slot holder's work is local and finite, so the wait ends; a
+        record is never dropped for want of a slot.
+        """
+        self._take(None, priority)
+        try:
+            yield
+        finally:
+            self._give()
+
+    def count(self, name: str) -> None:
+        with self._lock:
+            self._counts[name] += 1
+
+    def counts(self) -> dict[str, int]:
+        """How many requests each limit shed or degraded since the relay started."""
+        with self._lock:
+            return dict(self._counts)
 
     def acquire_connection(self) -> bool:
         with self._lock:
@@ -129,12 +285,52 @@ class HostBudget:
             self._bytes += count
 
 
+class SlotPriority:
+    """One sandbox's place in the host's parse-slot queue: ahead of every other box once set.
+
+    Set when the sandbox is deregistered. Its waits for a slot, those already
+    waiting included, then go before every wait that is not set; only the
+    slots' current holders are waited for. Waits that are all set, or none,
+    take turns as before.
+    """
+
+    def __init__(self, budget: HostBudget) -> None:
+        self._budget = budget
+        self._set = False
+
+    def set(self) -> None:
+        self._budget._prioritise(self)
+
+    @property
+    def is_set(self) -> bool:
+        return self._set
+
+
+#: What ``HostBudget.counts`` reports: parses skipped for want of a slot, so the
+#: call was recorded briefly, bodies that missed their deadline, bodies over a
+#: listener's share, and streams whose content stopped being recorded at the
+#: byte budget.
+SHED_COUNTS: Final[tuple[str, ...]] = (
+    "parse_fallbacks",
+    "body_timeouts",
+    "listener_refusals",
+    "stream_fallbacks",
+)
+#: Charges and releases parsed stream bytes against a listener's share of the
+#: host byte budget; a charge that would go past it returns false.
+StreamBytes = tuple[Callable[[int], bool], Callable[[int], None]]
+
 # The fixed answer to a connection over the cap. 503 is in the box's
 # replay ladder, so a shed connection is backpressure rather than a
 # failed review, and `Connection: close` frames the empty body without
 # spending a handler thread.
 _SHED_RESPONSE: Final[bytes] = (
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+)
+# The answer to a body past its deadline; the connection closes, as the rest
+# of the body may still be on its way. Both box clients retry a 408.
+_BODY_TIMEOUT_RESPONSE: Final[bytes] = (
+    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 )
 
 # Hop-by-hop headers never cross a proxy in either direction, plus the
@@ -168,9 +364,27 @@ class ExchangeObserver(Protocol):
     def finish(self, *, status_code: int | None, error_class: str | None = None) -> None: ...
 
 
-ObserverFactory = Callable[
-    [str, str, bytes, httpx.Response | None, datetime, float], ExchangeObserver | None
-]
+#: Called for every forwarded request with its method, the normalised path
+#: sent upstream, its body, the response if known, when and the monotonic time it
+#: started, and its API kind (``chat``, ``responses`` or ``other``).
+class ObserverFactory(Protocol):
+    """Creates the observer of one forwarded request."""
+
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        response: httpx.Response | None,
+        observed_at: datetime,
+        started: float,
+        api: str,
+        /,
+        *,
+        stream_bytes: StreamBytes | None = ...,
+    ) -> ExchangeObserver | None: ...
+
+
 SpanFactory = Callable[[], AbstractContextManager[object]]
 
 
@@ -214,37 +428,30 @@ def _connection_tokens(values: list[str] | str | None) -> frozenset[str]:
     return frozenset(token.strip().lower() for token in joined.split(",") if token.strip())
 
 
-def _canonical_path(target: str, url: httpx.URL) -> bool:
-    """Whether the target's path is exactly the path forwarded upstream.
+def normalised_path(path: str) -> str:
+    """The path a provider serves for one the relay forwards, to classify and record it.
 
-    A dot segment, a doubled slash or a percent-escape in the path would be
-    normalised (by the relay or the provider) to a path other than the one the
-    relay matched, so a billed call could escape recording; such a target is
-    refused instead.
+    Percent-escapes are decoded, ``;`` parameters, empty and dot segments
+    dropped, and case folded, so a disguised model call is told apart from any
+    other request only by what it reaches.
     """
-    path = target.split("?", 1)[0]
-    return "%" not in path and "//" not in path and url.path == path
+    segments: list[str] = []
+    for segment in unquote(path).split("/"):
+        segment = segment.split(";", 1)[0]
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(segment)
+    return ("/" + "/".join(segments)).casefold()
 
 
-def _request_billed_usage(body: bytes) -> bytes:
-    """Best-effort OpenRouter usage request; retain an unusable or large body verbatim."""
-    if len(body) > MAX_PARSED_REQUEST_BYTES:
-        return body
-    try:
-        from seceng_common.json_codec import dumps
-        from seceng_common.relay.exchange import _json_object
-
-        document = _json_object(body)
-        usage = document.get("usage", {})
-        if not isinstance(usage, dict):
-            return body
-        if usage.get("include") is True:
-            return body
-        document["usage"] = {**usage, "include": True}
-        rewritten = dumps(document).encode("utf-8")
-        return rewritten if len(rewritten) <= _MAX_REQUEST_BODY_BYTES else body
-    except Exception:
-        return body
+def upstream_api(method: str, path: str) -> str:
+    """A forwarded request's kind, decided once: ``chat``, ``responses`` or ``other``."""
+    api = MODEL_APIS.get(normalised_path(path)) if method.upper() == "POST" else None
+    return api or "other"
 
 
 class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -272,6 +479,9 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.span_factory = span_factory
         self.metrics = metrics
         self.budget = budget
+        # This listener's request bytes, held to its share of the host budget.
+        self._body_lock = threading.Lock()
+        self._body_bytes = 0
         self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         self._handlers = threading.Condition()
         self._active_handlers = 0
@@ -311,6 +521,37 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         except BaseException:
             self._release_slot()
             raise
+
+    def acquire_body_bytes(self, count: int) -> bool:
+        """Reserve a body's bytes within this listener's share; false sheds it."""
+        if self.budget is None:
+            return True
+        with self._body_lock:
+            if self._body_bytes + count > self.budget.listener_bytes:
+                return False
+            self._body_bytes += count
+            return True
+
+    def release_body_bytes(self, count: int) -> None:
+        if self.budget is not None:
+            with self._body_lock:
+                self._body_bytes -= count
+
+    def hold_stream_bytes(self, count: int) -> bool:
+        """Charge parsed stream bytes as a body's are; false, and counted, past either bound."""
+        if self.budget is None:
+            return True
+        if self.acquire_body_bytes(count):
+            if self.budget.acquire_bytes(count):
+                return True
+            self.release_body_bytes(count)
+        self.budget.count("stream_fallbacks")
+        return False
+
+    def release_stream_bytes(self, count: int) -> None:
+        if self.budget is not None:
+            self.release_body_bytes(count)
+            self.budget.release_bytes(count)
 
     def _release_slot(self) -> None:
         with self._handlers:
@@ -452,28 +693,91 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 "request body over the relay's cap",
             )
             return
+        deadline = time.monotonic() + _BODY_DEADLINE_SECONDS
         budget = self.server.budget
-        if budget is not None and not budget.acquire_bytes(length):
-            if self.server.metrics is not None:
-                self.server.metrics.record("refused")
-            logger.warning("model relay: over the host request budget; answering 503")
-            # Read the body away in small pieces first: closing with it unread
-            # would reset the connection, and the box would never see the 503.
-            with suppress(OSError):
-                remaining = length
-                while remaining > 0 and (piece := self.rfile.read(min(remaining, 65536))):
-                    remaining -= len(piece)
-                self.wfile.write(_SHED_RESPONSE)
-            self.close_connection = True
-            return
-        try:
-            self._forward_body(method, target, length)
-        finally:
+        if not self.server.acquire_body_bytes(length):
             if budget is not None:
-                budget.release_bytes(length)
+                budget.count("listener_refusals")
+            self._shed(length, deadline, listener=True)
+            return
+        if budget is not None and not budget.acquire_bytes(length):
+            self.server.release_body_bytes(length)
+            self._shed(length, deadline, listener=False)
+            return
+        held = True
 
-    def _forward_body(self, method: str, target: str, length: int) -> None:
-        body = self.rfile.read(length) if length > 0 else b""
+        def release() -> None:
+            nonlocal held
+            if held:
+                held = False
+                self.server.release_body_bytes(length)
+                if budget is not None:
+                    budget.release_bytes(length)
+
+        try:
+            body = self._read_body(length, deadline)
+            if body is None:
+                # Freed before the answer, which a box that stopped reading may never take.
+                release()
+                if budget is not None:
+                    budget.count("body_timeouts")
+                if self.server.metrics is not None:
+                    self.server.metrics.record("refused")
+                logger.warning("model relay: request body past its deadline; answering 408")
+                with suppress(OSError):
+                    self.wfile.write(_BODY_TIMEOUT_RESPONSE)
+                self.close_connection = True
+                return
+            self._forward_body(method, target, length, body)
+        finally:
+            release()
+
+    def _read_body(self, length: int, deadline: float) -> bytes | None:
+        """Read the body by its deadline; None past it, fewer bytes if the box hung up.
+
+        Each socket read still times out after the box socket's own timeout.
+        """
+        pieces: list[bytes] = []
+        missing = length
+        try:
+            while missing > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.connection.settimeout(min(_BOX_IO_TIMEOUT_SECONDS, remaining))
+                piece = self.rfile.read1(min(missing, _BODY_PIECE_BYTES))
+                if not piece:
+                    break
+                pieces.append(piece)
+                missing -= len(piece)
+        except TimeoutError:
+            return None
+        finally:
+            self.connection.settimeout(_BOX_IO_TIMEOUT_SECONDS)
+        return b"".join(pieces)
+
+    def _shed(self, length: int, deadline: float, *, listener: bool) -> None:
+        """Answer the retryable 503 for a body over the listener's share or the host's budget."""
+        if self.server.metrics is not None:
+            self.server.metrics.record("refused")
+        if listener:
+            logger.warning("model relay: over the listener's share; answering 503")
+        else:
+            logger.warning("model relay: over the host request budget; answering 503")
+        # Read the body away first, by its deadline: closing with it unread
+        # would reset the connection, and the box would never see the 503.
+        with suppress(OSError):
+            missing = length
+            while missing > 0 and (remaining := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(min(_BOX_IO_TIMEOUT_SECONDS, remaining))
+                if not (piece := self.rfile.read1(min(missing, 65536))):
+                    break
+                missing -= len(piece)
+            self.connection.settimeout(_BOX_IO_TIMEOUT_SECONDS)
+            self.wfile.write(_SHED_RESPONSE)
+        self.close_connection = True
+
+    def _forward_body(self, method: str, target: str, length: int, body: bytes) -> None:
         # A box that hangs up mid-body must not have a truncated request forwarded.
         if len(body) != length:
             self._refuse(HTTPStatus.BAD_REQUEST, method, target, "truncated request body")
@@ -482,9 +786,6 @@ class _RelayHandler(BaseHTTPRequestHandler):
             url = _origin.join(target)
         except httpx.InvalidURL:
             self._refuse(HTTPStatus.BAD_REQUEST, method, target, "unparsable request target")
-            return
-        if not _canonical_path(target, url):
-            self._refuse(HTTPStatus.BAD_REQUEST, method, target, "non-canonical request target")
             return
         # The join's result is the host pin's security invariant. No input
         # the current stdlib parser produces reaches this refusal (a
@@ -500,28 +801,30 @@ class _RelayHandler(BaseHTTPRequestHandler):
             )
             return
         drop = _PINNED_REQUEST_HEADERS | _connection_tokens(self.headers.get_all("Connection"))
-        # Decided once, here, on the canonical path; the recorder is only
-        # created for a call this names.
-        observe_model_call = (
-            self.server.observer_factory is not None and method == "POST" and url.path in MODEL_APIS
-        )
-        if observe_model_call:
-            # Observe raw response bytes; a provider that ignores this
-            # preference is explicitly counted as a recording drop.
+        # Every forwarded request is recorded; its kind is decided once, here,
+        # on the path the provider serves, whatever the box spelled.
+        observe = self.server.observer_factory is not None
+        # The path exactly as sent: the provider decodes it once, and so do we.
+        sent = url.raw_path.split(b"?", 1)[0].decode("ascii", "replace")
+        api = upstream_api(method, sent)
+        if observe:
+            # Observe raw response bytes, so usage can be read; a provider that
+            # ignores this preference still gets its request recorded, briefly.
             drop = drop | {"accept-encoding"}
         headers = [
             (name, value) for name, value in self.headers.items() if name.lower() not in drop
         ]
-        if observe_model_call:
+        if observe:
             headers.append(("Accept-Encoding", "identity"))
-            body = _request_billed_usage(body)
         headers.append(("Authorization", f"Bearer {self.server.relay_api_key}"))
+        # The body goes as the box sent it, never parsed on the way: OpenRouter
+        # reports usage and cost in every response without being asked.
         request = self.server.relay_client.build_request(method, url, headers=headers, content=body)
         observed_at = datetime.now(UTC)
         started = time.monotonic()
         observer = (
-            self._observer(method, url.path, body, None, observed_at, started)
-            if observe_model_call
+            self._observer(method, normalised_path(sent), body, None, observed_at, started, api)
+            if observe
             else None
         )
         try:
@@ -582,12 +885,20 @@ class _RelayHandler(BaseHTTPRequestHandler):
         upstream: httpx.Response | None,
         observed_at: datetime,
         started: float,
+        api: str,
     ) -> ExchangeObserver | None:
         if self.server.observer_factory is None:
             return None
         try:
+            # ``stream_bytes`` is passed only with a host budget, so a factory may leave it out.
+            extra: dict[str, Any] = {}
+            if self.server.budget is not None:
+                extra["stream_bytes"] = (
+                    self.server.hold_stream_bytes,
+                    self.server.release_stream_bytes,
+                )
             return self.server.observer_factory(
-                method, target, body, upstream, observed_at, started
+                method, target, body, upstream, observed_at, started, api, **extra
             )
         except Exception:
             logger.warning("model relay: recording observer unavailable")

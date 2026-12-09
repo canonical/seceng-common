@@ -25,6 +25,22 @@ class PrefixTests(unittest.TestCase):
         self.assertEqual(len(decoder.decode(second)), 2)
         self.assertEqual(decoder.decode(changed), [{"role": "user", "content": "edited"}])
 
+    def test_an_owned_history_is_persisted_as_given_and_encodes_the_same(self):
+        # The relay's spool gives its own scrubbed record up: copying it twice
+        # more was most of the memory its writer took for a large history.
+        history = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}]
+        copied, owned = [], []
+        PrefixEncoder(None).encode("a", 0, history[:1], copied.append)
+        encoder = PrefixEncoder(None)
+        encoder.encode("a", 0, history[:1], owned.append, owned=True)
+        given = [*history]
+        encoder.encode("a", 1, given, owned.append, owned=True)
+        self.assertEqual(owned[0], copied[0])
+        self.assertEqual(owned[1]["prefix_seq"], 0)
+        self.assertEqual(owned[1]["messages"], history[1:])
+        self.assertIs(owned[1]["messages"][0], given[1])
+        self.assertIsNot(copied[0]["messages"][0], history[0])
+
     def test_conversations_are_independent_and_corrupt_references_fail(self):
         encoder, decoder = PrefixEncoder(Scrubber()), PrefixDecoder()
         a = encoder.encode("a", 1, ["message"], lambda _: None)

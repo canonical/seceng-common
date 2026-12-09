@@ -1,6 +1,5 @@
 """A review relay recording session drains bounded, attributed exchanges."""
 
-import json
 import socket
 import threading
 import time
@@ -55,6 +54,10 @@ def test_real_relay_streams_and_drains_attributed_redacted_records(tmp_path):
         b"data: [DONE]\n\n"
     )
 
+    body = (
+        b'{"model":"m","messages":[{"role":"user","content":"private-key"}],'
+        b'"temperature":0.1234567890123456789}'
+    )
     seen = []
 
     def upstream(request):
@@ -72,18 +75,11 @@ def test_real_relay_streams_and_drains_attributed_redacted_records(tmp_path):
         ) as socket_path,
         httpx.Client(transport=httpx.HTTPTransport(uds=str(socket_path))) as client,
     ):
-        response = client.post(
-            "http://localhost/api/v1/chat/completions",
-            content=(
-                b'{"model":"m","messages":[{"role":"user","content":"private-key"}],'
-                b'"temperature":0.1234567890123456789}'
-            ),
-        )
+        response = client.post("http://localhost/api/v1/chat/completions", content=body)
         assert response.content == wire
     assert seen[0].headers["accept-encoding"] == "identity"
-    forwarded = json.loads(seen[0].read(), parse_float=Decimal)
-    assert forwarded["usage"]["include"] is True
-    assert forwarded["temperature"] == Decimal("0.1234567890123456789")
+    # Forwarded byte for byte: the relay asks for nothing, and the cost still comes back.
+    assert seen[0].read() == body
     result = session.close(3)
     assert result.drained and result.spool_usable and result.observed == 1 and result.dropped == 0
     with read_spools(
@@ -217,8 +213,15 @@ def test_close_waits_for_inflight_and_counts_refused_calls(tmp_path):
         assert [record.payload["generation_id"] for record in records] == ["gen"]
 
 
-def test_compressed_response_is_counted_as_dropped_without_interfering(tmp_path):
-    _root, _step_uid, session = _session(tmp_path)
+def _records(root, step_uid):
+    with read_spools(
+        root, step_uid, ["review.jsonl"], max_total_bytes=1 << 20, max_record_bytes=8192
+    ) as records:
+        return [record.payload for record in records]
+
+
+def test_a_compressed_response_still_yields_a_short_record_of_the_call(tmp_path):
+    root, step_uid, session = _session(tmp_path)
     response = httpx.Response(200, headers={"content-encoding": "gzip"})
     observer = session(
         "POST",
@@ -229,13 +232,18 @@ def test_compressed_response_is_counted_as_dropped_without_interfering(tmp_path)
         time.monotonic(),
     )
     assert observer is not None
+    observer.feed(b"\x1f\x8b compressed bytes")
     observer.finish(status_code=200)
     result = session.close(3)
-    assert result.drained and result.spool_usable and result.dropped == 1
+    assert result.drained and result.spool_usable and result.dropped == 0
+    (payload,) = _records(root, step_uid)
+    assert payload["content_recorded"] is False and payload["request_format"] == "chat"
+    assert payload["messages"] == [] and payload["response"] is None
+    assert payload["response_bytes"] == len(b"\x1f\x8b compressed bytes") and payload["usage"] == {}
 
 
-def test_invalid_request_is_counted_as_dropped_after_the_exchange_finishes(tmp_path):
-    _root, _step_uid, session = _session(tmp_path)
+def test_an_unreadable_model_request_still_yields_a_short_record(tmp_path):
+    root, step_uid, session = _session(tmp_path)
     response = httpx.Response(200, headers={"content-type": "application/json"})
     observer = session(
         "POST",
@@ -246,10 +254,13 @@ def test_invalid_request_is_counted_as_dropped_after_the_exchange_finishes(tmp_p
         time.monotonic(),
     )
     assert observer is not None
-    assert observer.feed(b'{"id":"gen","choices":[]}')
+    assert observer.feed(b'{"id":"gen","choices":[],"usage":{"cost":0.5}}')
     observer.finish(status_code=200)
     result = session.close(3)
-    assert result.drained and result.spool_usable and result.observed == 1 and result.dropped == 1
+    assert result.drained and result.spool_usable and result.observed == 1 and result.dropped == 0
+    (payload,) = _records(root, step_uid)
+    assert payload["content_recorded"] is False and payload["generation_id"] == "gen"
+    assert payload["cost_usd"] == Decimal("0.5") and "not-json" not in repr(payload)
 
 
 def test_upstream_wait_is_counted_as_inflight_before_headers_arrive(tmp_path):

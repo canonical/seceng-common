@@ -1,19 +1,21 @@
 """Per-sandbox relay registrations do not mix calls or reuse spools."""
 
+import json
 import os
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from decimal import Decimal
 
 import httpx
 import pytest
 
+from seceng_common.relay.http import SMALL_PARSE_BYTES, HostBudget
 from seceng_common.relay.merge import read_spools
 from seceng_common.relay.registry import CaptureLimits, RegistrationError, RelayRegistry
 
 
-def _registry(root, upstream=None, max_registrations=2):
+def _registry(root, upstream=None, max_registrations=2, budget=None, limit=8192, drain=3):
     return RelayRegistry(
         root,
         api_key="host-secret",
@@ -22,13 +24,14 @@ def _registry(root, upstream=None, max_registrations=2):
             max_active=4,
             queue_size=8,
             max_chunk_bytes=8192,
-            max_request_bytes=8192,
-            max_response_bytes=8192,
+            max_request_bytes=limit,
+            max_response_bytes=limit,
             max_event_bytes=8192,
-            max_record_bytes=8192,
+            max_record_bytes=limit,
         ),
-        drain_timeout=3,
+        drain_timeout=drain,
         transport=httpx.MockTransport(upstream or (lambda request: httpx.Response(200))),
+        budget=budget,
     )
 
 
@@ -86,6 +89,62 @@ def test_listeners_record_independent_sandboxes_and_refuse_spool_reuse(tmp_path)
             assert "host-secret" not in repr(records[0].payload)
         with pytest.raises(RegistrationError, match="spool already exists"):
             _register(registry, step_uid, sandbox)
+    assert registry.close() == ()
+
+
+def test_every_registration_shares_the_hosts_parse_slots_and_a_small_call_needs_none(tmp_path):
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    seen = []
+    reply = b'{"id":"gen","choices":[],"usage":{"cost":0.25}}'
+
+    def upstream(request):
+        seen.append(request.read())
+        return httpx.Response(
+            200, headers={"content-type": "application/json"}, content=iter([reply])
+        )
+
+    budget = HostBudget(max_connections=8, max_body_bytes=4 << 20, parse_slots=1, parse_wait=0.2)
+    written, record_slot = [], budget.record_slot
+
+    @contextmanager
+    def noted(priority=None):
+        with record_slot(priority):
+            written.append(True)
+            yield
+
+    budget.record_slot = noted
+    registry = _registry(root, upstream, budget=budget, limit=1 << 20)
+    step_uid = str(uuid.uuid4())
+    path = _register(registry, step_uid, "candidate")
+    small = b'{"model":"m","messages":[{"role":"user","content":"hi"}]}'
+    history = [{"role": "user", "content": "x" * SMALL_PARSE_BYTES}]
+    large = json.dumps({"model": "m", "messages": history}).encode()
+    spool = root / step_uid / "candidate.jsonl"
+    with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as client:
+        with budget.parsing() as held:
+            assert held
+            # Neither call waits for the slot to be forwarded, and both go as they came.
+            assert client.post("http://localhost/api/v1/chat/completions", content=small)
+            assert client.post("http://localhost/api/v1/chat/completions", content=large)
+            assert seen == [small, large]
+            # The small call is recorded whole without the slot; the large one
+            # briefly, once its wait for the slot ends, still with its cost.
+            deadline = time.monotonic() + 5
+            while spool.read_bytes().count(b"\n") < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert registry.load()["parse_fallbacks"] == 1
+        # With the slot free the large call is recorded whole, and written in the slot.
+        assert client.post("http://localhost/api/v1/chat/completions", content=large)
+    result = registry.deregister(step_uid=step_uid, sandbox="candidate")
+    assert result.drained and result.observed == 3 and result.dropped == 0
+    assert written == [True]
+    with read_spools(
+        root, step_uid, ["candidate.jsonl"], max_total_bytes=4 << 20, max_record_bytes=1 << 20
+    ) as records:
+        payloads = [record.payload for record in records]
+    assert [payload.get("content_recorded", True) for payload in payloads] == [True, False, True]
+    assert [payload["cost_usd"] for payload in payloads] == [Decimal("0.25")] * 3
     assert registry.close() == ()
 
 
@@ -174,6 +233,197 @@ def test_a_cut_sandbox_closes_its_spool_for_the_worker_and_writes_the_late_call_
             payloads = [record.payload for record in records]
     assert [(p["generation_id"], p["cost_usd"]) for p in payloads] == [("gen-9", Decimal("0.2"))]
     assert not (root / step_uid / "box.jsonl").exists()
+    assert registry.close() == ()
+
+
+def _stream_in_flight(path):
+    """Start a streaming call on the listener at ``path`` that runs until its upstream ends."""
+    import threading
+
+    def late_call():
+        with (
+            suppress(httpx.HTTPError),
+            httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), timeout=60) as client,
+        ):
+            client.post(
+                "http://localhost/api/v1/chat/completions",
+                content=b'{"model":"m","stream":true,"messages":[]}',
+            )
+
+    caller = threading.Thread(target=late_call)
+    caller.start()
+    return caller
+
+
+def _claimed(root, step_uid):
+    from seceng_common.relay.merge import claim_spools
+
+    with claim_spools(
+        root,
+        step_uid,
+        ["box.jsonl"],
+        max_total_bytes=1 << 30,
+        max_record_bytes=1 << 20,
+        durable_prefix=True,
+    ) as claim:
+        return [record.payload for record in claim.records]
+
+
+def test_a_cut_while_the_writer_waits_for_a_busy_hosts_slot_claims_what_is_written(tmp_path):
+    import threading
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    streaming, generating = threading.Event(), threading.Event()
+    budget = HostBudget(max_connections=8, max_body_bytes=16 << 20)
+    gate, entered, record_slot = threading.Event(), [], budget.record_slot
+
+    @contextmanager
+    def busy_host_slot(priority=None):
+        # The third record waits for a slot, as writers do on a loaded host.
+        entered.append(True)
+        if len(entered) == 3:
+            gate.wait(60)
+        with record_slot(priority):
+            yield
+
+    budget.record_slot = busy_host_slot
+    registry = _registry(
+        root, _cut_upstream(streaming, generating), budget=budget, limit=1 << 20, drain=4
+    )
+    step_uid = str(uuid.uuid4())
+    path = _register(registry, step_uid, "box")
+    history = json.dumps([{"role": "user", "content": "x" * SMALL_PARSE_BYTES}]).encode()
+    with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as client:
+        for _ in range(3):
+            body = b'{"model":"m","messages":' + history + b"}"
+            assert client.post("http://localhost/api/v1/chat/completions", content=body).is_success
+    caller = _stream_in_flight(path)
+    try:
+        assert streaming.wait(5)
+        started = time.monotonic()
+        result = registry.deregister(step_uid=step_uid, sandbox="box")
+        # Within the drain, and the spool is unlocked behind the two records written.
+        assert time.monotonic() - started < 4
+        assert not result.drained and result.spool_usable and result.observed == 4
+        assert [p["generation_id"] for p in _claimed(root, step_uid)] == ["gen-1"] * 2
+    finally:
+        gate.set()
+        generating.set()
+        caller.join(10)
+    deadline, payloads = time.monotonic() + 10, []
+    while len(payloads) < 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+        with (
+            suppress(Exception),
+            read_spools(
+                root,
+                step_uid,
+                ["box.late.jsonl"],
+                max_total_bytes=1 << 30,
+                max_record_bytes=1 << 20,
+            ) as records,
+        ):
+            payloads = [record.payload for record in records]
+    # The third finished call and the late one are kept beside it, for recovery.
+    assert sorted(p["generation_id"] for p in payloads) == ["gen-1", "gen-9"]
+    assert registry.close() == ()
+
+
+def test_a_call_that_ended_just_before_the_cut_is_in_the_claim(tmp_path):
+    import threading
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    streaming, generating = threading.Event(), threading.Event()
+    budget = HostBudget(max_connections=8, max_body_bytes=16 << 20, parse_slots=1)
+    registry = _registry(
+        root, _cut_upstream(streaming, generating), budget=budget, limit=1 << 20, drain=6
+    )
+    step_uid = str(uuid.uuid4())
+    path = _register(registry, step_uid, "box")
+    caller = _stream_in_flight(path)
+    taken, release = threading.Event(), threading.Event()
+
+    def busy():
+        # Another box's parse holds the host's one slot for a while.
+        with budget.parsing():
+            taken.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=busy)
+    holder.start()
+    try:
+        assert streaming.wait(5) and taken.wait(5)
+        history = json.dumps([{"role": "user", "content": "x" * SMALL_PARSE_BYTES}]).encode()
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as client:
+            body = b'{"model":"m","messages":' + history + b"}"
+            assert client.post("http://localhost/api/v1/chat/completions", content=body).is_success
+        # Its record waits for the slot past the listener's two seconds for calls in flight.
+        threading.Timer(2.5, release.set).start()
+        started = time.monotonic()
+        result = registry.deregister(step_uid=step_uid, sandbox="box")
+        assert time.monotonic() - started < 6
+        assert not result.drained and result.spool_usable and result.observed == 2
+        (payload,) = _claimed(root, step_uid)
+        assert payload["generation_id"] == "gen-1" and payload.get("content_recorded", True)
+    finally:
+        release.set()
+        generating.set()
+        caller.join(10)
+        holder.join(10)
+    assert registry.close() == ()
+
+
+def test_a_sandbox_deregistered_on_a_busy_host_still_claims_every_finished_call(tmp_path):
+    import threading
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    streaming, generating = threading.Event(), threading.Event()
+    budget = HostBudget(max_connections=16, max_body_bytes=16 << 20, parse_slots=1, parse_wait=30)
+    registry = _registry(
+        root, _cut_upstream(streaming, generating), budget=budget, limit=1 << 20, drain=4
+    )
+    step_uid = str(uuid.uuid4())
+    path = _register(registry, step_uid, "box")
+    stop = threading.Event()
+
+    def other_box():
+        # Other boxes' writers keep the host's one slot busy, six of them always waiting.
+        while not stop.is_set():
+            with budget.record_slot():
+                time.sleep(0.4)
+
+    others = [threading.Thread(target=other_box) for _ in range(6)]
+    for thread in others:
+        thread.start()
+    caller = None
+    try:
+        time.sleep(1)
+        history = json.dumps([{"role": "user", "content": "x" * SMALL_PARSE_BYTES}]).encode()
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as client:
+            for _ in range(3):
+                body = b'{"model":"m","messages":' + history + b"}"
+                assert client.post(
+                    "http://localhost/api/v1/chat/completions", content=body
+                ).is_success
+        caller = _stream_in_flight(path)
+        assert streaming.wait(5)
+        # Their records wait behind the other boxes' until deregistration puts them first.
+        result = registry.deregister(step_uid=step_uid, sandbox="box")
+    finally:
+        stop.set()
+        generating.set()
+        for thread in others:
+            thread.join(10)
+        if caller is not None:
+            caller.join(10)
+    assert not result.drained and result.spool_usable and result.observed == 4
+    payloads = _claimed(root, step_uid)
+    assert [p["generation_id"] for p in payloads] == ["gen-1"] * 3
+    assert all(p.get("content_recorded", True) for p in payloads)
     assert registry.close() == ()
 
 

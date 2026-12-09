@@ -1,10 +1,13 @@
 # Recording relay
 
-The host relay forwards each sandbox's model calls to OpenRouter with the
-host's key and records them to a spool the worker merges into the step's
-transcript. `service.py` is the process, `control.py` the local control socket
-workers register sandboxes on, and `http.py` the per-sandbox listener. The
-charm library's `charmlibs.seceng.relay.RecordingService` installs and
+The host relay forwards each sandbox's requests to OpenRouter with the host's
+key, whatever their method or path, and records every request it forwards to a
+spool the worker merges into the step's transcript: a chat or responses call
+whole, any other request (or a model call whose content cannot be captured) as
+a short record of its method, path, status, timing, sizes and reported cost,
+without content. `service.py` is the process, `control.py` the local control
+socket workers register sandboxes on, and `http.py` the per-sandbox listener.
+The charm library's `charmlibs.seceng.relay.RecordingService` installs and
 restarts it.
 
 ## Relay restart policy

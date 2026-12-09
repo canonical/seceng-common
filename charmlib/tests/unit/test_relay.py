@@ -71,13 +71,16 @@ def test_the_relay_runs_as_its_own_hardened_user(
         'ReadWritePaths=/tmp',
         'ProtectHome=yes',
         'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6',
-        'MemoryMax=2G',
+        # One number: the unit's limits, and the relay's request budget derived from it.
+        'MemoryMax=2147483648\n',
+        'MemoryHigh=1610612736\n',
+        'SECENG_RELAY_MEMORY_MAX_BYTES=2147483648',
+        'MALLOC_ARENA_MAX=2',
         'TasksMax=4096',
         'SECENG_RELAY_ALLOWED_UID=0',
-        'SECENG_RELAY_MAX_HOST_REQUEST_BYTES=268435456',
     ):
         assert directive in unit
-    assert 'PrivateTmp' not in unit
+    assert 'PrivateTmp' not in unit and 'MAX_HOST_REQUEST_BYTES' not in unit
     assert service.environment.read_text().splitlines() == [
         'OPENROUTER_API_KEY=fixture-key',
         'OPENROUTER_KEY_NAME=patching-staging',
@@ -151,7 +154,7 @@ def test_an_older_release_keeps_its_relay_on_root_which_it_requires(
     service.configure(enabled=True, version='0.9', agent_env=service.root / 'agent.env')
     unit = service.definition.read_text()
     assert 'User=' not in unit and 'Group=' not in unit
-    assert 'NoNewPrivileges=yes' in unit and 'MemoryMax=2G' in unit
+    assert 'NoNewPrivileges=yes' in unit and 'MemoryMax=2147483648' in unit
     assert not any(call.argv[0] == '/usr/sbin/useradd' for call in calls)
     assert relay.runs_unprivileged(service.root / 'venvs' / '1.0')
     assert not relay.runs_unprivileged(service.root / 'venvs' / '0.9')

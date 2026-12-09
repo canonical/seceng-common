@@ -158,7 +158,8 @@ class RelaySpool:
                 sync=sync,
             )
 
-        encoder.encode(payload["conversation"], seq, payload["messages"], persist)
+        # The scrubbed record is this spool's own and is written at once.
+        encoder.encode(payload["conversation"], seq, payload["messages"], persist, owned=True)
 
     def _write(self, value: dict[str, Any], *, sync: bool) -> None:
         """Write one bounded line, synced if asked.

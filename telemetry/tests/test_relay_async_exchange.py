@@ -203,3 +203,43 @@ def test_idle_recording_threads_block_instead_of_polling(tmp_path):
     observer.finish(status_code=200)
     assert observer.close(2) and spool.close(2)
     assert spool.pending == 0
+
+
+def test_a_lost_stream_observation_releases_its_byte_budget_charge():
+    held, charged = [], threading.Event()
+
+    def hold(count):
+        held.append(count)
+        charged.set()
+        return True
+
+    def release(count):
+        held.append(-count)
+
+    class Sink:
+        def submit(self, _data):
+            return True
+
+    observer = AsyncRelayExchange(
+        b'{"model":"m","messages":[]}',
+        queue_size=4,
+        max_chunk_bytes=1024,
+        exchange_options={
+            "api": "chat",
+            "role": "reviewer",
+            "conversation": "candidate",
+            "sink": Sink(),
+            "max_request_bytes": 4096,
+            "max_response_bytes": 1 << 20,
+            "max_event_bytes": 4096,
+            "streaming": True,
+            "stream_bytes": (hold, release),
+        },
+    )
+    assert observer.feed(b'data: {"choices":[{"index":0,"delta":{"content":"a"}}]}\n\n')
+    assert charged.wait(3)
+    # A chunk over the bound loses the observation; what it held is released.
+    assert not observer.feed(b"x" * 2048)
+    observer.finish(status_code=200)
+    assert not observer.close(3)
+    assert held and held[0] > 0 and sum(held) == 0

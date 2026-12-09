@@ -6,9 +6,10 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from contextlib import AbstractContextManager, nullcontext
 
-from seceng_common.json_codec import dumps, loads
+from seceng_common.json_codec import loads
+from seceng_common.relay.http import SMALL_PARSE_BYTES
 from seceng_common.relay.spool import RelaySpool
 
 #: The bytes that may wait for the writer before a new record is dropped.
@@ -24,14 +25,17 @@ CUT_SECONDS = 1.0
 class AsyncRelaySpool:
     """Move spool writes off the forwarding path, with bounded queued bytes.
 
-    ``submit`` accepts immutable JSON bytes and ``submit_record`` an already built
-    record the caller no longer changes, with its size if the caller knows it;
-    neither waits, nor transfers file or network operations to the caller. A
-    record is dropped, and counted, only when ``max_queued_bytes`` already wait:
-    a burst of records is queued whole. The writer takes everything queued in
-    one pass and syncs the spool once per pass, not once per record. A
-    successful submission is not a durability acknowledgement: callers must
-    wait for a successful close before merging.
+    ``submit`` accepts immutable JSON bytes; it never waits, nor transfers
+    file or network operations to the caller. A record is dropped, and
+    counted, only when ``max_queued_bytes`` already wait: a burst of records
+    is queued whole. The writer takes everything queued in one pass and syncs
+    the spool once per pass, not once per record. A successful submission is
+    not a durability acknowledgement: callers must wait for a successful close
+    before merging.
+
+    The writer parses, scrubs and encodes each record over ``SMALL_PARSE_BYTES``
+    inside ``record_slot``, if given: the relay's host parse slots, waited for
+    as long as they take, as every holder's work is local.
 
     ``cut`` closes the spool behind the records written so far, for its owner
     to claim while records are still to come: the writer finishes the record
@@ -47,6 +51,7 @@ class AsyncRelaySpool:
         *,
         max_record_bytes: int,
         max_queued_bytes: int = DEFAULT_QUEUED_BYTES,
+        record_slot: Callable[[], AbstractContextManager[object]] | None = None,
         late_spool: Callable[[], RelaySpool] | None = None,
     ) -> None:
         if type(max_record_bytes) is not int or max_record_bytes <= 0:
@@ -56,9 +61,10 @@ class AsyncRelaySpool:
         self._spool = spool
         self._max_record_bytes = max_record_bytes
         self._max_queued_bytes = max_queued_bytes
+        self._record_slot = record_slot or nullcontext
         self._lock = threading.Lock()
         self._ready = threading.Condition(self._lock)
-        self._items: deque[tuple[Any, int]] = deque()
+        self._items: deque[bytes] = deque()
         # Held while a record is written, so a cut lands between two records.
         self._write = threading.Lock()
         self._queued_bytes = 0
@@ -80,23 +86,7 @@ class AsyncRelaySpool:
         """Queue an immutable record immediately, or count it as dropped."""
         if not isinstance(record, bytes) or len(record) > self._max_record_bytes:
             return self._refuse()
-        return self._put(record, len(record))
-
-    def submit_record(self, record: dict[str, Any], size: int | None = None) -> bool:
-        """Queue a built record without serialising it when ``size`` says how big it is.
-
-        The spool bounds its written size; ``size`` only charges the queue.
-        """
-        if not isinstance(record, dict):
-            return self._refuse()
-        if size is None:
-            try:
-                size = len(dumps(record))
-            except Exception:
-                return self._refuse()
-        if type(size) is not int or size < 0:
-            return self._refuse()
-        return self._put(record, size)
+        return self._put(record)
 
     def _refuse(self) -> bool:
         with self._lock:
@@ -104,7 +94,8 @@ class AsyncRelaySpool:
             self._rejected += 1
         return False
 
-    def _put(self, record: Any, size: int) -> bool:
+    def _put(self, record: bytes) -> bool:
+        size = len(record)
         with self._lock:
             # A record larger than the whole bound still goes in alone, behind an empty queue.
             if self._closed or (
@@ -113,7 +104,7 @@ class AsyncRelaySpool:
                 self._dropped += 1
                 self._rejected += 1
                 return False
-            self._items.append((record, size))
+            self._items.append(record)
             self._queued_bytes += size
             self._unwritten += 1
             self._ready.notify()
@@ -131,23 +122,22 @@ class AsyncRelaySpool:
                         return
                     batch, self._items = self._items, deque()
                 unsynced: RelaySpool | None = None
-                for record, size in batch:
+                while batch:
+                    record = batch.popleft()
+                    slot = self._record_slot if len(record) > SMALL_PARSE_BYTES else nullcontext
                     try:
-                        with self._write:
-                            if not self._cut_done and self._must_cut(size):
+                        with slot(), self._write:
+                            if not self._cut_done and self._must_cut(len(record)):
                                 self._close_main()
                             target = self._target()
-                            value: Any = record if isinstance(record, dict) else loads(record)
-                            if not isinstance(value, dict):
-                                raise ValueError("record must be an object")
-                            if target.append(value, sync=False):
+                            if self._append(target, record):
                                 unsynced = target
                     except Exception:
                         with self._lock:
                             self._dropped += 1
                     finally:
                         with self._lock:
-                            self._queued_bytes -= size
+                            self._queued_bytes -= len(record)
                             self._unwritten -= 1
                             self._ready.notify_all()
                 if unsynced is not None:
@@ -190,6 +180,14 @@ class AsyncRelaySpool:
                 raise ValueError("no late spool")
             self._late = self._late_spool()
         return self._late
+
+    @staticmethod
+    def _append(spool: RelaySpool, record: bytes) -> int:
+        """Write one record unsynced; its parsed form is gone when this returns."""
+        value = loads(record)
+        if not isinstance(value, dict):
+            raise ValueError("record must be an object")
+        return int(spool.append(value, sync=False))
 
     def cut_by(self, deadline: float) -> None:
         """Have the writer cut rather than start a record it might not write by ``deadline``.

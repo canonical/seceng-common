@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from seceng_common.relay.sse import SSEObserver
+from seceng_common.relay.sse import Parsing, SSEObserver
 
 
 class ChatStreamAssembler:
@@ -15,10 +15,15 @@ class ChatStreamAssembler:
     """
 
     def __init__(
-        self, *, max_event_bytes: int, max_total_bytes: int, header_generation_id: str | None = None
+        self,
+        *,
+        max_event_bytes: int,
+        max_total_bytes: int,
+        header_generation_id: str | None = None,
+        parsing: Parsing | None = None,
     ) -> None:
         self._observer = SSEObserver(
-            max_event_bytes=max_event_bytes, max_total_bytes=max_total_bytes
+            max_event_bytes=max_event_bytes, max_total_bytes=max_total_bytes, parsing=parsing
         )
         self._header_id = header_generation_id if isinstance(header_generation_id, str) else None
         self._id: str | None = None
@@ -27,6 +32,11 @@ class ChatStreamAssembler:
         self._choices: dict[int, dict[str, Any]] = {}
         self._usage: dict[str, Any] | None = None
         self._failed = False
+
+    @property
+    def unparsed(self) -> bool:
+        """Whether a large event found no host parse slot in time."""
+        return self._observer.unparsed
 
     def feed(self, piece: bytes) -> None:
         """Observe one wire chunk; malformed telemetry never affects forwarding."""
@@ -38,6 +48,12 @@ class ChatStreamAssembler:
                 self._merge(event)
         except Exception:
             self._failed = True
+
+    def detach(self) -> tuple[SSEObserver, dict[str, Any]]:
+        """Stop keeping content; return the parser, mid-stream, and the usage and ID seen so far."""
+        seen = {"usage": self._usage, "id": None if self._id_conflict else self._id}
+        self._events, self._choices, self._failed = [], {}, True
+        return self._observer, {key: value for key, value in seen.items() if value is not None}
 
     def _merge(self, event: dict[str, Any]) -> None:
         identifier = event.get("id")

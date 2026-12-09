@@ -88,7 +88,43 @@ def test_an_otlp_only_reply_is_no_longer_read_as_export_counts(monkeypatch: pyte
     monkeypatch.setattr(scrape, '_request', request)
     data = scrape.render('vmp', 'worker', SystemDService('test'), '/fixture').decode()
     assert 'vmp_relay_up{worker="worker"} 1' in data and 'telemetry_export' not in data
-    assert sent == [b'{"op":"export_diagnostics"}\n']
+    assert sent == [b'{"op":"load"}\n', b'{"op":"export_diagnostics"}\n']
+
+
+def test_the_relays_load_counters_are_scraped_and_a_relay_without_them_omits_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calls recorded briefly for want of a slot, bodies late or over a share, streams cut short."""
+    monkeypatch.setattr(SystemDService, 'restart_count', lambda _: 0)
+    monkeypatch.setattr(scrape, '_relay_snapshot', lambda _: (dict.fromkeys(scrape._OUTCOMES, 0), None))
+    load: dict[str, object] = {
+        'ok': True,
+        'parse_fallbacks': 3,
+        'body_timeouts': 2,
+        'listener_refusals': 1,
+        'stream_fallbacks': 4,
+    }
+    replies: list[tuple[dict[str, object], bool]] = [
+        (load, True),
+        ({'ok': True}, False),
+        ({**load, 'body_timeouts': -1}, False),
+        # A relay from before stream fallbacks were counted: its load is not read.
+        ({key: value for key, value in load.items() if key != 'stream_fallbacks'}, False),
+    ]
+    for reply, expected in replies:
+
+        def request(path: str, message: bytes, reply: dict[str, object] = reply) -> dict[str, object]:
+            if message == b'{"op":"load"}\n':
+                return reply
+            return {'ok': True, 'otlp': None, 'heartbeat': None, 'log_fields_dropped': None}
+
+        monkeypatch.setattr(scrape, '_request', request)
+        data = scrape.render('vmp', 'worker', SystemDService('test'), '/fixture').decode()
+        assert 'vmp_relay_up{worker="worker"} 1' in data
+        assert ('vmp_relay_parse_fallbacks_total{worker="worker"} 3' in data) is expected
+        assert ('vmp_relay_body_timeouts_total{worker="worker"} 2' in data) is expected
+        assert ('vmp_relay_listener_refusals_total{worker="worker"} 1' in data) is expected
+        assert ('vmp_relay_stream_fallbacks_total{worker="worker"} 4' in data) is expected
 
 
 @pytest.mark.parametrize('behaviour', ['refuses', 'silent', 'garbage', 'absent'])

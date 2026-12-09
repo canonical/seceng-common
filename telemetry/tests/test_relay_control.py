@@ -13,10 +13,11 @@ import pytest
 
 from seceng_common.relay.client import RelayClient, RelayClientError
 from seceng_common.relay.control import ControlError, ControlServer
+from seceng_common.relay.http import HostBudget
 from seceng_common.relay.registry import CaptureLimits, RelayRegistry
 
 
-def _service(tmp_path, *, allowed_uid=None):
+def _service(tmp_path, *, allowed_uid=None, budget=None):
     root = tmp_path / "steps"
     root.mkdir(mode=0o700)
     private = tmp_path / "control"
@@ -29,6 +30,7 @@ def _service(tmp_path, *, allowed_uid=None):
         limits=limits,
         drain_timeout=3,
         transport=httpx.MockTransport(lambda _: httpx.Response(200, content=iter([b"{}"]))),
+        budget=budget,
     )
     path = private / "relay.sock"
     server = ControlServer(
@@ -459,6 +461,26 @@ def test_control_metrics_report_aggregate_wire_results_only(tmp_path):
         }
         assert _request(path, {"op": "metrics", "path": "private-fixture"})["ok"] is False
         lease.close()
+    finally:
+        service.close()
+
+
+def test_the_load_op_counts_what_the_host_budget_shed(tmp_path):
+    budget = HostBudget(max_connections=8, max_body_bytes=1 << 20, parse_wait=0)
+    service, path = _service(tmp_path, budget=budget)
+    service.start()
+    try:
+        assert _request(path, {"op": "load"}) == {
+            "ok": True,
+            "parse_fallbacks": 0,
+            "body_timeouts": 0,
+            "listener_refusals": 0,
+            "stream_fallbacks": 0,
+        }
+        with budget.parsing(), budget.parsing(), budget.parsing() as held:
+            assert not held
+        assert _request(path, {"op": "load"})["parse_fallbacks"] == 1
+        assert _request(path, {"op": "load", "x": 1})["ok"] is False
     finally:
         service.close()
 

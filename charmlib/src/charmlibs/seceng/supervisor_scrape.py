@@ -57,6 +57,18 @@ def _relay_snapshot(path: str) -> tuple[dict[str, int], int | None]:
     return calls, unclaimed
 
 
+#: The relay's load counters (its ``load`` op), each rendered as ``relay_<name>_total``.
+_LOAD = ('parse_fallbacks', 'body_timeouts', 'listener_refusals', 'stream_fallbacks')
+
+
+def _relay_load(path: str) -> dict[str, int]:
+    """Return what the relay's host budget shed or degraded; raise for a relay without the op."""
+    result = _request(path, b'{"op":"load"}\n')
+    if set(result) != {'ok', *_LOAD} or not all(_count(result[name]) for name in _LOAD):
+        raise ValueError('invalid sample')
+    return {name: result[name] for name in _LOAD}
+
+
 def _relay_exports(path: str) -> dict[str, typing.Any]:
     """Return the relay's export counts; raise when a relay does not answer them."""
     result = _request(path, b'{"op":"export_diagnostics"}\n')
@@ -96,6 +108,14 @@ def render(namespace: str, worker: str, service: SystemDService, relay: str | No
             metric('relay_refused_total', 'counter', [(label, calls['refused'])])
             if unclaimed is not None:
                 metric('relay_unclaimed_spools', 'gauge', [(label, unclaimed)])
+            try:
+                load = _relay_load(relay)
+            except (OSError, ValueError, RecursionError):
+                # A release before the op: its samples are simply absent.
+                pass
+            else:
+                for name in _LOAD:
+                    metric(f'relay_{name}_total', 'counter', [(label, load[name])])
             try:
                 result = _relay_exports(relay)
             except (OSError, ValueError, RecursionError):

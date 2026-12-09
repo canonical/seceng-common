@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime
+from functools import partial
 from urllib.parse import urlsplit
 
 import httpx
@@ -13,7 +14,14 @@ from seceng_common.genai import model_call_parent
 from seceng_common.names import ATTRIBUTION as _NAME
 from seceng_common.relay.async_exchange import AsyncRelayExchange
 from seceng_common.relay.async_spool import CUT_SECONDS, AsyncRelaySpool
-from seceng_common.relay.http import MAX_PARSED_REQUEST_BYTES, MODEL_APIS
+from seceng_common.relay.http import (
+    MAX_PARSED_REQUEST_BYTES,
+    HostBudget,
+    SlotPriority,
+    StreamBytes,
+    normalised_path,
+    upstream_api,
+)
 from seceng_common.relay.result import CaptureResult as CaptureResult
 from seceng_common.trace_context import valid_span_id
 
@@ -22,10 +30,11 @@ class RelayCapture:
     """Make nonblocking observers and wait for their scrubbed spool on close.
 
     One instance belongs to one sandbox registration. The caller supplies an
-    already private, scrubbed spool and explicit attribution. The relay
-    creates an observer only for a model call it has named (``MODEL_APIS``); a
-    request body over ``MAX_PARSED_REQUEST_BYTES`` is counted as observed and
-    dropped, never parsed.
+    already private, scrubbed spool and explicit attribution. The relay calls
+    it for every request it forwards, with the API kind it decided, and each
+    is counted in ``observed`` and recorded once: a model call whole, any
+    other request (or a model call body over ``MAX_PARSED_REQUEST_BYTES``,
+    never parsed) as a short record without content.
     """
 
     def __init__(
@@ -43,6 +52,8 @@ class RelayCapture:
         max_response_bytes: int,
         max_event_bytes: int,
         parent_span_id: str | None = None,
+        budget: HostBudget | None = None,
+        priority: SlotPriority | None = None,
     ) -> None:
         if (
             any(
@@ -71,6 +82,10 @@ class RelayCapture:
         self._key_name = key_name
         self._attempt = attempt
         self._parent_span_id = parent_span_id
+        # The host's parse slots, which every listener's recorders and spool writers share.
+        self._budget = budget
+        # This sandbox's place in their queue, which its spool writer may share.
+        self._priority = priority or (budget.priority() if budget is not None else None)
         self._max_active = max_active
         self._queue_size = queue_size
         self._max_chunk_bytes = max_chunk_bytes
@@ -98,6 +113,15 @@ class RelayCapture:
             self._unsafe_handlers = not drained
             self._condition.notify_all()
 
+    def prioritise(self) -> None:
+        """Put this sandbox's parses, and its spool writes if they share its priority, first.
+
+        From now on they take the next free host parse slot ahead of other
+        boxes'. Deregistration calls it before it stops the listener.
+        """
+        if self._priority is not None:
+            self._priority.set()
+
     @property
     def spool_finished(self) -> bool:
         """Whether a failed drain is final or its spool writer is still running."""
@@ -124,26 +148,40 @@ class RelayCapture:
         response: httpx.Response | None,
         observed_at: datetime,
         started: float,
+        api: str | None = None,
+        /,
+        *,
+        stream_bytes: StreamBytes | None = None,
     ) -> _PendingCapture | None:
-        """Create a call observer immediately; unrelated requests are ignored."""
+        """Create the observer of one forwarded request immediately.
+
+        ``stream_bytes`` charges a recorded stream's parsed events to the
+        listener's share of the host byte budget.
+        """
         try:
-            api = MODEL_APIS.get(urlsplit(target).path) if method == "POST" else None
+            path = normalised_path(urlsplit(target).path)
         except ValueError:
-            return None
-        if api is None:
-            return None
+            path = "/"
+        kind = api if api in {"chat", "responses", "other"} else upstream_api(method, path)
         with self._condition:
             self._observed += 1
-            if (
-                self._closing
-                or self._active >= self._max_active
-                or len(body) > MAX_PARSED_REQUEST_BYTES
-            ):
+            if self._closing or self._active >= self._max_active:
                 self._dropped += 1
                 return None
             self._active += 1
             self._streaming += 1
-        pending = _PendingCapture(self, api, body, observed_at, started)
+        content = kind != "other" and len(body) <= MAX_PARSED_REQUEST_BYTES
+        pending = _PendingCapture(
+            self,
+            kind,
+            body,
+            observed_at,
+            started,
+            method=method,
+            path=path,
+            content=content,
+            stream_bytes=stream_bytes,
+        )
         if response is not None:
             pending.on_response(response)
         return pending
@@ -155,13 +193,19 @@ class RelayCapture:
         response: httpx.Response | None,
         observed_at: datetime,
         started: float,
+        *,
+        method: str,
+        path: str,
+        content: bool,
+        stream_bytes: StreamBytes | None = None,
     ) -> AsyncRelayExchange | None:
         try:
             encoding = (
                 response.headers.get("content-encoding", "").strip().lower() if response else ""
             )
-            if encoding not in {"", "identity"}:
-                raise ValueError("compressed response cannot be observed")
+            # A compressed response cannot be read: the request is still
+            # recorded, as a short record without its usage.
+            readable = encoding in {"", "identity"}
             content_type = response.headers.get("content-type", "") if response else ""
             return AsyncRelayExchange(
                 body,
@@ -186,6 +230,14 @@ class RelayCapture:
                     "streaming": content_type.lower().split(";", 1)[0].strip()
                     == "text/event-stream",
                     "generation_id": response.headers.get("x-generation-id") if response else None,
+                    "method": method,
+                    "path": path,
+                    "content": content and readable,
+                    "parse_response": readable,
+                    "parsing": partial(self._budget.parsing, self._priority)
+                    if self._budget is not None
+                    else None,
+                    "stream_bytes": stream_bytes,
                 },
             )
         except Exception:
@@ -208,6 +260,7 @@ class RelayCapture:
         closed.
         """
         deadline = time.monotonic() + max(0.0, timeout)
+        self.prioritise()
         cut_before = self._spool.was_cut
         self._spool.cut_by(deadline)
         # The waits leave the cut its sync and close, or what is left if less.
@@ -236,13 +289,27 @@ class RelayCapture:
 
 
 class _PendingCapture:
-    """Track a model call before upstream headers exist."""
+    """Track a forwarded request before upstream headers exist."""
 
     def __init__(
-        self, session: RelayCapture, api: str, body: bytes, observed_at: datetime, started: float
+        self,
+        session: RelayCapture,
+        api: str,
+        body: bytes,
+        observed_at: datetime,
+        started: float,
+        *,
+        method: str,
+        path: str,
+        content: bool,
+        stream_bytes: StreamBytes | None = None,
     ) -> None:
         self._session = session
+        self._stream_bytes = stream_bytes
         self._api = api
+        self._method = method
+        self._path = path
+        self._content = content
         self._body = body
         self._observed_at = observed_at
         self._started = started
@@ -254,7 +321,15 @@ class _PendingCapture:
         if not self._started_recording:
             self._started_recording = True
             self._exchange = self._session._start_exchange(
-                self._api, self._body, response, self._observed_at, self._started
+                self._api,
+                self._body,
+                response,
+                self._observed_at,
+                self._started,
+                method=self._method,
+                path=self._path,
+                content=self._content,
+                stream_bytes=self._stream_bytes,
             )
 
     def on_response(self, response: httpx.Response) -> None:

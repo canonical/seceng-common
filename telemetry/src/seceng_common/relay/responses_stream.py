@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from seceng_common.relay.sse import SSEObserver
+from seceng_common.relay.sse import Parsing, SSEObserver
 
 _TERMINAL = frozenset({"response.completed", "response.failed", "response.incomplete"})
 
@@ -19,10 +19,15 @@ class ResponsesStreamAssembler:
     """
 
     def __init__(
-        self, *, max_event_bytes: int, max_total_bytes: int, header_generation_id: str | None = None
+        self,
+        *,
+        max_event_bytes: int,
+        max_total_bytes: int,
+        header_generation_id: str | None = None,
+        parsing: Parsing | None = None,
     ) -> None:
         self._observer = SSEObserver(
-            max_event_bytes=max_event_bytes, max_total_bytes=max_total_bytes
+            max_event_bytes=max_event_bytes, max_total_bytes=max_total_bytes, parsing=parsing
         )
         self._header_id = header_generation_id if isinstance(header_generation_id, str) else None
         self._events: list[dict[str, Any]] = []
@@ -31,6 +36,11 @@ class ResponsesStreamAssembler:
         self._id: str | None = None
         self._id_conflict = False
         self._failed = False
+
+    @property
+    def unparsed(self) -> bool:
+        """Whether a large event found no host parse slot in time."""
+        return self._observer.unparsed
 
     def feed(self, piece: bytes) -> None:
         """Observe arbitrary chunks; errors affect the recording only."""
@@ -42,6 +52,12 @@ class ResponsesStreamAssembler:
                 self._merge(event)
         except Exception:
             self._failed = True
+
+    def detach(self) -> tuple[SSEObserver, dict[str, Any]]:
+        """Stop keeping content; return the parser, mid-stream, and the ID seen so far."""
+        seen = None if self._id_conflict else self._id
+        self._events, self._response, self._failed = [], None, True
+        return self._observer, {"id": seen} if seen is not None else {}
 
     def _merge(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")

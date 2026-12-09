@@ -26,6 +26,11 @@ from .systemd import SystemDError, SystemDService, systemctl
 from .workload import RELAY_VERSION_FILE
 
 CONTROL = Path('/run/seceng-relay/control.sock')
+#: The relay's memory limit. Its unit's MemoryMax and MemoryHigh, and the host request
+#: budget the relay derives from it (an eighth, 256 MiB), all follow this one number.
+#: Two malloc arenas keep each handler thread from holding the bodies it freed: with
+#: one per thread, 16 bodies at the parse cap peaked at 1.26 GiB instead of 0.74.
+MEMORY_MAX_BYTES = 2 * 1024 * 1024 * 1024
 UNIT_DIR = Path('/etc/systemd/system')
 SPOOLS = Path('/var/lib/seceng-relay/steps')
 #: The service user: the relay holds the provider key and parses sandbox traffic,
@@ -212,8 +217,8 @@ Environment=SECENG_RELAY_DRAIN_SECONDS=2 SECENG_RELAY_SWEEP_SECONDS=3600 SECENG_
 Environment=SECENG_RELAY_QUEUE_SIZE=16 SECENG_RELAY_MAX_CHUNK_BYTES=1048576 SECENG_RELAY_MAX_REQUEST_BYTES=16777216
 Environment=SECENG_RELAY_MAX_RESPONSE_BYTES=16777216 SECENG_RELAY_MAX_EVENT_BYTES=16777216
 Environment=SECENG_RELAY_MAX_RECORD_BYTES=33554432 SECENG_RELAY_HEALTH_FILE_ENABLED=1
-Environment=SECENG_RELAY_MAX_HOST_CONNECTIONS=256 SECENG_RELAY_MAX_HOST_REQUEST_BYTES=268435456
-Environment=SECENG_RELAY_MAX_SPOOL_BYTES=268435456
+Environment=SECENG_RELAY_MAX_HOST_CONNECTIONS=256 SECENG_RELAY_MEMORY_MAX_BYTES={MEMORY_MAX_BYTES}
+Environment=SECENG_RELAY_MAX_SPOOL_BYTES=268435456 MALLOC_ARENA_MAX=2
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -233,8 +238,8 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
-MemoryHigh=1536M
-MemoryMax=2G
+MemoryHigh={MEMORY_MAX_BYTES * 3 // 4}
+MemoryMax={MEMORY_MAX_BYTES}
 TasksMax=4096
 ExecStart={binary}
 Restart=on-failure

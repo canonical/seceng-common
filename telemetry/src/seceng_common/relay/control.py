@@ -3,7 +3,11 @@
 The relay service (:mod:`seceng_common.relay.service`) serves it on a private
 Unix socket. Each connection carries one JSON request line and its reply. The
 ``registrations`` op counts the sandboxes registered now, which the charm
-reads before restarting the relay (see ``README.md``, "Relay restart policy"). A
+reads before restarting the relay (see ``README.md``, "Relay restart policy").
+The ``load`` op counts what the host budget shed or degraded: calls recorded
+briefly for want of a parse slot, bodies past their deadline, bodies over a
+listener's share, and streams whose content stopped being recorded at the byte
+budget. A
 ``register`` connection then stays open as the registration's lease: when the
 worker closes it, or dies and the kernel closes it, a registration that was not
 deregistered is reclaimed, so its listener, threads and spool lock are freed
@@ -168,6 +172,8 @@ class _Handler(socketserver.BaseRequestHandler):
                 "heartbeat": totals.get("heartbeat"),
                 "log_fields_dropped": log_field_drops.count("seceng-relay"),
             }, None
+        if request == {"op": "load"}:
+            return {"ok": True, **server.registry.load()}, None
         if request == {"op": "registrations"}:
             # The charm holds a relay restart while any sandbox is registered.
             return {"ok": True, "active": server.registry.active}, None

@@ -27,7 +27,12 @@ from seceng_common.operational_logging import install_operational_logging
 from seceng_common.relay.client import RelayClient, RelayClientError
 from seceng_common.relay.control import ControlServer
 from seceng_common.relay.fs import private_directory
-from seceng_common.relay.http import _MAX_REQUEST_BODY_BYTES, HostBudget, SpanFactory
+from seceng_common.relay.http import (
+    DEFAULT_MEMORY_MAX_BYTES,
+    HostBudget,
+    SpanFactory,
+    host_request_bytes,
+)
 from seceng_common.relay.registry import CaptureLimits, RelayRegistry
 from seceng_common.relay.retention import sweep_unclaimed
 from seceng_common.scrubber import Scrubber
@@ -58,8 +63,10 @@ class ServiceConfig:
     key_name: str = ""
     trace_endpoint: str | None = None
     health_file: bool = False
-    #: Connections and request-body bytes shared by every sandbox's listener.
+    #: Connections and request-body bytes shared by every sandbox's listener. The
+    #: bytes derive from the unit's memory limit (``host_request_bytes``).
     max_host_connections: int = 256
+    memory_max_bytes: int = DEFAULT_MEMORY_MAX_BYTES
     max_host_request_bytes: int = 256 * 1024 * 1024
 
 
@@ -141,6 +148,18 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
     # Every registration holds its control connection as its lease.
     if max_connections <= max_registrations:
         raise ServiceConfigError("invalid relay configuration")
+    # The unit's MemoryMax: the host's request budget derives from it, never set beside it.
+    memory_max = _optional_integer(
+        env,
+        "SECENG_RELAY_MEMORY_MAX_BYTES",
+        DEFAULT_MEMORY_MAX_BYTES,
+        minimum=1024 * 1024 * 1024,
+        maximum=2**40,
+    )
+    try:
+        max_host_request_bytes = host_request_bytes(memory_max)
+    except ValueError:
+        raise ServiceConfigError("invalid relay configuration") from None
     health_flag = env.get("SECENG_RELAY_HEALTH_FILE_ENABLED", "0")
     if health_flag not in {"0", "1"}:
         raise ServiceConfigError("invalid relay configuration")
@@ -164,14 +183,8 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
             minimum=1,
             maximum=65536,
         ),
-        # One request at the relay's cap must always fit, or its 503 never ends.
-        max_host_request_bytes=_optional_integer(
-            env,
-            "SECENG_RELAY_MAX_HOST_REQUEST_BYTES",
-            ServiceConfig.max_host_request_bytes,
-            minimum=_MAX_REQUEST_BODY_BYTES,
-            maximum=2**40,
-        ),
+        memory_max_bytes=memory_max,
+        max_host_request_bytes=max_host_request_bytes,
     )
 
 
