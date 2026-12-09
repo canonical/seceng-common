@@ -26,9 +26,11 @@ def test_only_allowed_content_free_fields_reach_the_file(tmp_path):
     assert stored["last_error_class"] == "TimeoutError"
     assert "private fixture content" not in path.read_text()
     assert path.stat().st_mode & 0o777 == 0o600
+    # A name outside the shared grammar is written as Other; the file keeps updating.
     report["last_error_class"] = "private error content"
-    assert not reporter.write_once()
-    assert json.loads(path.read_text()) == stored
+    assert reporter.write_once()
+    assert json.loads(path.read_text())["last_error_class"] == "Other"
+    assert "private error content" not in path.read_text()
 
 
 def test_background_failure_is_isolated_and_stop_is_bounded(tmp_path):

@@ -17,8 +17,9 @@ def test_poll_history_uses_only_real_aware_timestamps_and_does_not_move_backward
     assert tracker.snapshot()["last_polls"] == {"queue": now.isoformat()}
     with pytest.raises(ValueError):
         tracker.record_poll("queue", now.replace(tzinfo=None))
-    with pytest.raises(ValueError):
-        tracker.record_poll("private queue", now)
+    # A name outside the shared grammar is recorded as Other, never raised into the poll loop.
+    tracker.record_poll("private queue", now)
+    assert tracker.snapshot()["last_polls"] == {"queue": now.isoformat(), "Other": now.isoformat()}
 
 
 def _input(value):
@@ -116,3 +117,81 @@ def test_recognized_status_is_preserved_across_control_results_and_bad_envelopes
         control.intercept_activity(Next(None)).execute_activity(_input({"status": "success"}))
     )
     assert "last_step_outcome" not in control.snapshot()
+
+
+def _run(tracker, result=None, error=None):
+    class Next(ActivityInboundInterceptor):
+        async def execute_activity(self, input):
+            if error is not None:
+                raise error
+            return result
+
+    async def call():
+        inbound = tracker.intercept_activity(Next(None))
+        try:
+            return await inbound.execute_activity(_input("step"))
+        except BaseException as exc:
+            return exc
+
+    return asyncio.run(call())
+
+
+def test_an_odd_error_class_or_queue_never_stops_the_health_file(tmp_path, caplog):
+    """B9: one name outside the shared grammar used to stop every later write."""
+    from seceng_common.health import LocalHealthReporter
+
+    class _PrivateError(Exception):
+        pass
+
+    tracker = ActivityTracker()
+    _run(tracker, error=_PrivateError("private text"))
+    tracker.record_poll("_internal-queue", datetime.now(UTC))
+    path = tmp_path / "worker-health.json"
+
+    def snapshot():
+        return {
+            "preflight_ok": True,
+            "dependencies": {},
+            "task_queues": ["_internal-queue"],
+            **tracker.snapshot(),
+        }
+
+    reporter = LocalHealthReporter(path, snapshot)
+    assert reporter.write_once()
+    import json
+
+    report = json.loads(path.read_text())
+    assert report["last_error_class"] == "Other"
+    assert set(report["last_polls"]) == {"Other"} and report["task_queues"] == ["Other"]
+
+
+def test_a_failing_health_file_is_logged_once_and_its_recovery_once(tmp_path, caplog):
+    from seceng_common.health import LocalHealthReporter
+
+    state = {"report": {"preflight_ok": "yes", "dependencies": {}}}
+    reporter = LocalHealthReporter(tmp_path / "health.json", lambda: state["report"])
+    with caplog.at_level("INFO", logger="seceng_common.health"):
+        for _ in range(3):
+            assert not reporter.write_once()
+        state["report"] = {"preflight_ok": True, "dependencies": {}}
+        assert reporter.write_once() and reporter.write_once()
+    assert caplog.messages == [
+        "Worker health file is not being updated",
+        "Worker health file is being updated again",
+    ]
+
+
+def test_a_returned_failure_reports_its_code_as_the_error_class():
+    """m20: agents return failures; their code is the only error class there is."""
+    import json
+
+    tracker = ActivityTracker()
+    _run(tracker, result={"status": "failure", "error": {"code": "APPLY_PATCH_REJECTED"}})
+    assert tracker.snapshot()["last_error_class"] == "APPLY_PATCH_REJECTED"
+    assert tracker.snapshot()["last_step_outcome"] == "failure"
+    _run(tracker, result=json.dumps({"status": "failure", "error": {"code": "bad code!"}}))
+    assert tracker.snapshot()["last_error_class"] == "Other"
+    _run(tracker, result={"status": "success", "error": {"code": "IGNORED"}})
+    assert tracker.snapshot()["last_error_class"] is None
+    _run(tracker, result={"status": "failure"})
+    assert tracker.snapshot()["last_error_class"] is None

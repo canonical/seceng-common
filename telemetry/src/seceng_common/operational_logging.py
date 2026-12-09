@@ -20,6 +20,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+from seceng_common.export_metrics import DeltaTotals
 from seceng_common.schema import operational_attributes
 from seceng_common.scrubber import Scrubber
 from seceng_common.trace_context import current_traceparent
@@ -50,52 +51,17 @@ _WORKER_COMPONENTS = frozenset(
 )
 
 
-class _ComponentCounter:
+class _ComponentCounter(DeltaTotals[str]):
     """Retain counts across handler replacements and publish deltas to the active meter."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._totals: dict[str, int] = {}
-        self._published: dict[str, int] = {}
-        self._owner: object | None = None
-        self._sink: Callable[[str, int], None] | None = None
 
     def bind(self, component: str) -> Callable[[int], None]:
         if component not in _WORKER_COMPONENTS:
             raise ValueError("unknown operational logging component")
-        self._add(component, 0)
-        return partial(self._add, component)
+        self.add(component, 0)
+        return partial(self.add, component)
 
     def count(self, component: str) -> int | None:
-        with self._lock:
-            return self._totals.get(component)
-
-    def _add(self, component: str, count: int) -> None:
-        with self._lock:
-            self._totals[component] = self._totals.get(component, 0) + count
-            self._publish(component)
-
-    def attach(self, owner: object, sink: Callable[[str, int], None]) -> None:
-        with self._lock:
-            if owner is not self._owner:
-                self._owner = owner
-                self._published.clear()
-            self._sink = sink
-            for component in self._totals:
-                self._publish(component)
-
-    def _publish(self, component: str) -> None:
-        if self._sink is None:
-            return
-        total = self._totals[component]
-        previous = self._published.get(component)
-        if previous == total:
-            return
-        try:
-            self._sink(component, total - (previous or 0))
-        except Exception:
-            return
-        self._published[component] = total
+        return self.total(component)
 
 
 _FieldDropCounter = _ComponentCounter

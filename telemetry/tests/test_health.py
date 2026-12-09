@@ -33,7 +33,6 @@ def test_bad_snapshot_and_unwritable_destination_never_break_the_worker(tmp_path
     path = tmp_path / "health.json"
     assert write_health_file(path, preflight_ok=True, dependencies={})
     original = path.read_bytes()
-    assert not write_health_file(path, preflight_ok=True, dependencies={"bad key": True})
     assert not write_health_file(path, preflight_ok=True, dependencies={"temporal": 1})
     assert not write_health_file(
         path, preflight_ok=True, dependencies={}, last_step_outcome="prompt"

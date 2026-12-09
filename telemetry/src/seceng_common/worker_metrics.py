@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from seceng_common.names import NAME as _NAME
+
 if TYPE_CHECKING:
     from temporalio.runtime import Runtime
 
-_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:+-]{0,99}\Z")
+logger = logging.getLogger(__name__)
+
 _VERSION = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:+-]{0,199}\Z")
 _INFO = "vmp_worker_info"
 _READY = "vmp_worker_preflight_ok"
@@ -38,6 +42,9 @@ class WorkerHealthMetrics:
     configuration. A service without Temporal queues passes an empty sequence.
     Temporal workers attach to their existing Runtime; other services can append
     prometheus_text() to their existing metrics response. Neither path opens a port.
+
+    ``vmp_worker_preflight_ok`` means what VMP's own series of that name means:
+    the preflight passed and every reported dependency is ready.
     """
 
     def __init__(
@@ -57,6 +64,7 @@ class WorkerHealthMetrics:
         self._lock = threading.Lock()
         self._runtime: Runtime | None = None
         self._gauges: dict[str, Any] = {}
+        self._failing = False
 
     def attach_temporal(self, runtime: Runtime) -> None:
         """Install gauges once on this runtime and replay already observed samples."""
@@ -88,6 +96,9 @@ class WorkerHealthMetrics:
                 return
             with self._lock:
                 preflight, polls = snapshot.get("preflight_ok"), snapshot.get("last_polls")
+                deps = snapshot.get("dependencies")
+                if type(preflight) is bool and isinstance(deps, Mapping):
+                    preflight = preflight and all(value is True for value in deps.values())
                 queues = snapshot.get("task_queues", self._queues)
                 if not isinstance(queues, (list, tuple, set, frozenset)) or len(queues) > 32:
                     return
@@ -110,13 +121,20 @@ class WorkerHealthMetrics:
                                 self._set(_POLL, queue, seconds)
                     except (ValueError, OSError, OverflowError):
                         continue
-                deps = snapshot.get("dependencies")
                 if isinstance(deps, Mapping):
                     for dep in self._dependencies:
                         if type(value := deps.get(dep)) is bool:
                             self._set(_DEP, dep, int(value))
-        except Exception:
-            pass  # A failed meter or invalid report must not fail health reporting or a step.
+        except Exception as exc:
+            # A failed meter or invalid report must not fail health reporting or a step.
+            if not self._failing:
+                self._failing = True
+                logger.warning(
+                    "Worker health metrics could not be updated",
+                    extra={"error.class": type(exc).__name__},
+                )
+            return
+        self._failing = False
 
     def prometheus_text(self) -> str:
         """Return only known samples with their fixed names and two allowlisted labels."""

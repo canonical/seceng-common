@@ -39,9 +39,12 @@ def test_send_is_best_effort_and_bounded(monkeypatch):
 
     monkeypatch.setattr(reporter._opener, "open", open_request)
     assert reporter.send_once()
-    assert calls == [({"worker": "fixture"}, "Bearer dummy-token", 5)]
+    assert calls == [
+        ({"worker": "fixture", "expected_interval_seconds": 60}, "Bearer dummy-token", 5)
+    ]
     assert reporter.counts() == (1, 0)
-    reporter._snapshot = lambda: {"content": "x" * 20000}
+    reporter._max_body_bytes = 64
+    reporter._snapshot = lambda: {"worker": "fixture", "task_queues": ["q" * 100]}
     assert not reporter.send_once()
     assert reporter.counts() == (1, 1)
     assert len(calls) == 1
@@ -136,3 +139,106 @@ def test_unacknowledged_responses_never_count_as_success(monkeypatch, status, bo
     monkeypatch.setattr(reporter._opener, "open", open_request)
     assert not reporter.send_once()
     assert reporter.counts() == (0, 1)
+
+
+def _accepting(calls):
+    @contextmanager
+    def open_request(request, timeout):
+        calls.append(json.loads(request.data))
+        yield type(
+            "Response", (), {"status": 200, "read": lambda _self, _size: b'{"status":"accepted"}'}
+        )()
+
+    return open_request
+
+
+def test_only_the_fields_vmp_accepts_are_sent_in_the_shape_it_requires(monkeypatch):
+    snapshot = {
+        "worker": "fixture",
+        "unit": "fixture/0",
+        "version": "1.2",
+        "git_sha": "",
+        "task_queues": ["queue", "_private-queue"],
+        "last_polls": {"queue": "2026-01-01T00:00:00Z", "_private-queue": None},
+        "in_flight": 2,
+        "preflight_ok": True,
+        "dependencies": {"temporal": True, "bad name": False},
+        "last_error_class": "_PrivateError",
+        "last_step_outcome": "success",
+        "unchecked_polls": ["queue"],
+        "prompt": "private fixture content",
+    }
+    reporter = HeartbeatReporter(ENDPOINT, "dummy-token", lambda: snapshot, interval_seconds=120.0)
+    calls = []
+    monkeypatch.setattr(reporter._opener, "open", _accepting(calls))
+    assert reporter.send_once()
+    assert calls == [
+        {
+            "worker": "fixture",
+            "unit": "fixture/0",
+            "version": "1.2",
+            "git_sha": None,
+            "task_queues": ["queue", "Other"],
+            "last_polls": {"queue": "2026-01-01T00:00:00+00:00", "Other": None},
+            "in_flight": 2,
+            "preflight_ok": True,
+            "dependencies": {"temporal": True, "Other": False},
+            "last_error_class": "Other",
+            "last_step_outcome": "success",
+            "expected_interval_seconds": 120,
+        }
+    ]
+
+
+@pytest.mark.parametrize("interval", [0.5, 0, -1, float("inf"), True, 604801])
+def test_the_interval_is_a_whole_number_of_seconds_vmp_accepts(interval):
+    with pytest.raises(ValueError):
+        HeartbeatReporter(ENDPOINT, "dummy-token", lambda: {}, interval_seconds=interval)
+
+
+def test_local_failures_never_mark_vmp_unreachable(monkeypatch, caplog):
+    from urllib.error import HTTPError
+
+    state = {"snapshot": lambda: {"worker": "fixture"}}
+    reporter = HeartbeatReporter(ENDPOINT, "dummy-token", lambda: state["snapshot"]())
+    answers = []
+
+    @contextmanager
+    def open_request(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, int):
+            raise HTTPError(ENDPOINT, answer, "refused", {}, None)
+        yield type("Response", (), {"status": 200, "read": lambda _self, _size: answer})()
+
+    monkeypatch.setattr(reporter._opener, "open", open_request)
+    answers.append(b'{"status":"accepted"}')
+    assert reporter.send_once() and reporter.reachable() is True
+
+    def broken():
+        raise RuntimeError("private snapshot failure")
+
+    state["snapshot"] = broken
+    with caplog.at_level("WARNING", logger="seceng_common.heartbeat"):
+        for _ in range(5):
+            assert not reporter.send_once()
+        assert reporter.reachable() is True
+        state["snapshot"] = lambda: {"worker": "fixture", "in_flight": -1}
+        assert not reporter.send_once()
+        state["snapshot"] = lambda: {"worker": "fixture"}
+        # Schema drift: VMP answers, so it is reachable, but the report is lost and counted.
+        answers.extend([422] * 5)
+        for _ in range(5):
+            assert not reporter.send_once()
+        assert reporter.reachable() is True
+        assert reporter.local_failures == 11 and reporter.counts() == (1, 11)
+        # Only VMP's failure to answer counts toward unreachable.
+        answers.extend([503] * 3)
+        for _ in range(3):
+            assert not reporter.send_once()
+        assert reporter.reachable() is False
+    assert caplog.messages == [
+        "Worker heartbeat could not be built",
+        "VMP refused the worker heartbeat as malformed",
+        "VMP did not acknowledge the worker heartbeat",
+    ]
+    assert "private snapshot failure" not in caplog.text

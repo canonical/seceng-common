@@ -37,10 +37,11 @@ def test_native_worker_scrape_projects_only_configured_labels_and_real_polls():
     with urlopen(f"http://127.0.0.1:{port}/metrics", timeout=3) as response:
         scrape = response.read().decode()
     samples = {line for line in scrape.splitlines() if line.startswith("vmp_worker_")}
+    # Ready means what VMP's series means: preflight and every dependency, and s3 is down.
     assert samples == {
         'vmp_worker_info{version="1.2",worker="fixture"} 1',
-        'vmp_worker_preflight_ok{queue="idle",worker="fixture"} 1',
-        'vmp_worker_preflight_ok{queue="work",worker="fixture"} 1',
+        'vmp_worker_preflight_ok{queue="idle",worker="fixture"} 0',
+        'vmp_worker_preflight_ok{queue="work",worker="fixture"} 0',
         'vmp_worker_last_poll_timestamp{queue="work",worker="fixture"} 1767225600',
         'vmp_worker_dependency_ready{dependency="s3",worker="fixture"} 0',
         'vmp_worker_dependency_ready{dependency="temporal",worker="fixture"} 1',
@@ -54,3 +55,17 @@ def test_timer_preflight_has_an_empty_queue_and_never_a_poll():
     assert 'vmp_worker_preflight_ok{worker="sync",queue=""} 0' in metrics.prometheus_text()
     assert "vmp_worker_info" not in metrics.prometheus_text()
     assert "last_poll" not in metrics.prometheus_text()
+
+
+def test_a_failing_meter_is_logged_once_and_never_raised(caplog):
+    metrics = WorkerHealthMetrics(worker="fixture", version=None, queues=["q"], dependencies=[])
+
+    class Broken:
+        def set(self, *_args):
+            raise RuntimeError("meter down")
+
+    metrics._gauges = {name: Broken() for name in ("vmp_worker_preflight_ok",)}
+    with caplog.at_level("WARNING", logger="seceng_common.worker_metrics"):
+        for _ in range(3):
+            metrics.observe({"preflight_ok": True, "task_queues": ["q"]})
+    assert caplog.messages == ["Worker health metrics could not be updated"]

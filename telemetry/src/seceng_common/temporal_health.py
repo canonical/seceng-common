@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import threading
 from collections.abc import Mapping
 from contextlib import suppress
@@ -21,24 +20,35 @@ from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput, Interceptor
 
 from seceng_common.health import STEP_OUTCOMES, UNCHECKED_POLLS
+from seceng_common.names import error_class_name, name_or_other
 from seceng_common.step_debug import step_debug_scope
 
 logger = logging.getLogger(__name__)
-_QUEUE = re.compile(r"[A-Za-z0-9_.:/+-]{1,100}")
 
 
-def _returned_outcome(result: Any) -> str | None:
+def _returned_outcome(result: Any) -> tuple[str | None, str | None]:
+    """A step's returned status, and the code of a returned failure as its error class.
+
+    Agents return failures (``{"status": "failure", "error": {"code": ...}}``)
+    rather than raise them, so the code is the only error class there is.
+    """
     # Some workers return serialized status JSON. Control activities also use
     # this interceptor; a completion, counter or receipt is not a successful step.
     try:
         if isinstance(result, (str, bytes)):
             if len(result) > 65536:
-                return None
+                return None, None
             result = json.loads(result)
-        value = result.get("status") if isinstance(result, Mapping) else None
-        return value if isinstance(value, str) and value in STEP_OUTCOMES else None
+        if not isinstance(result, Mapping):
+            return None, None
+        value = result.get("status")
+        if not isinstance(value, str) or value not in STEP_OUTCOMES:
+            return None, None
+        error = result.get("error")
+        code = error.get("code") if value == "failure" and isinstance(error, Mapping) else None
+        return value, None if code is None else name_or_other(code)
     except (TypeError, ValueError, RecursionError, UnicodeError):
-        return None
+        return None, None
 
 
 class ActivityTracker(Interceptor):
@@ -84,9 +94,11 @@ class ActivityTracker(Interceptor):
             return False
 
     def record_poll(self, queue: str, timestamp: datetime) -> None:
-        """Record a real server-observed poll timestamp, without moving it backwards."""
-        if not _QUEUE.fullmatch(queue):
-            raise ValueError("invalid queue")
+        """Record a real server-observed poll timestamp, without moving it backwards.
+
+        A queue name the shared grammar refuses is recorded as ``Other``.
+        """
+        queue = name_or_other(queue)
         if timestamp.tzinfo is None or timestamp.utcoffset() is None:
             raise ValueError("poll timestamp must be timezone-aware")
         value = timestamp.astimezone(UTC)
@@ -98,8 +110,7 @@ class ActivityTracker(Interceptor):
 
     def record_poll_unchecked(self, queue: str) -> bool:
         """Record that Temporal refused to show this queue's pollers; True if newly so."""
-        if not _QUEUE.fullmatch(queue):
-            raise ValueError("invalid queue")
+        queue = name_or_other(queue)
         with self._lock:
             if queue in self._unchecked_polls:
                 return False
@@ -111,7 +122,7 @@ class ActivityTracker(Interceptor):
     def clear_poll_unchecked(self, queue: str) -> None:
         """Forget an earlier refusal: the latest answer for this queue was not one."""
         with self._lock:
-            self._unchecked_polls.discard(queue)
+            self._unchecked_polls.discard(name_or_other(queue))
 
     def snapshot(self) -> dict[str, Any]:
         """Return only content-free fields accepted by the VMP API."""
@@ -215,11 +226,10 @@ class _TrackedActivity(ActivityInboundInterceptor):
             if is_step:
                 # Inspecting a custom mapping must never change the activity result.
                 with suppress(Exception):
-                    outcome = _returned_outcome(result)
+                    outcome, error_class = _returned_outcome(result)
             return result
         except BaseException as exc:
-            name = type(exc).__name__
-            error_class = name if re.fullmatch(r"[A-Za-z0-9_.:/+-]{1,100}", name) else "Other"
+            error_class = error_class_name(exc)
             if is_step:
                 outcome = (
                     "cancelled"

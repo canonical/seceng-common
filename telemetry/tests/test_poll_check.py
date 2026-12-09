@@ -152,11 +152,12 @@ def test_the_health_file_lists_it_and_the_heartbeat_leaves_it_out(tmp_path, monk
             "dependencies": {},
             "in_flight": 0,
             "last_error_class": None,
+            "expected_interval_seconds": 60,
         }
     ]
 
 
-@pytest.mark.parametrize("unchecked", [["bad queue"], ["q"] * 33, "queue", [1]])
+@pytest.mark.parametrize("unchecked", [["q"] * 33, "queue"])
 def test_a_malformed_unchecked_list_is_never_written(tmp_path, unchecked):
     from seceng_common.health import write_health_file
 
@@ -165,3 +166,13 @@ def test_a_malformed_unchecked_list_is_never_written(tmp_path, unchecked):
         path, preflight_ok=True, dependencies={}, unchecked_polls=unchecked
     )
     assert not path.exists()
+
+
+def test_an_unchecked_queue_with_an_odd_name_is_written_as_other(tmp_path):
+    from seceng_common.health import write_health_file
+
+    path = tmp_path / "worker-health.json"
+    assert write_health_file(
+        path, preflight_ok=True, dependencies={}, unchecked_polls=["bad queue", 1, "q"]
+    )
+    assert json.loads(path.read_text())["unchecked_polls"] == ["Other", "q"]

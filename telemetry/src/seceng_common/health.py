@@ -3,23 +3,33 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
-import re
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,99}\Z")
+from seceng_common.names import name_or_other
+
+logger = logging.getLogger(__name__)
+
 STEP_OUTCOMES = frozenset({"success", "failure", "needs_human_input", "cancelled", "unknown"})
 #: Queues whose poller records Temporal refused to show; in the health file only.
 UNCHECKED_POLLS = "unchecked_polls"
 _MAX_BYTES = 16384
+_MAX_NAMES = 32
+
+
+def _names(values: Iterable[Any], what: str) -> list[str]:
+    if not isinstance(values, list) or len(values) > _MAX_NAMES:
+        raise ValueError(what)
+    return list(dict.fromkeys(name_or_other(value) for value in values))
 
 
 def write_health_file(
@@ -38,65 +48,87 @@ def write_health_file(
     The parent directory must already exist and be controlled by the worker or
     its charm. Readers see a complete old or new file, never a partial write.
     ``unchecked_polls`` names the queues whose polls Temporal refused to show.
+    A queue, dependency or error class the shared name grammar refuses is
+    written as ``Other``, so one odd name never stops the file updating.
     """
+    try:
+        _write_health_file(
+            path,
+            preflight_ok=preflight_ok,
+            dependencies=dependencies,
+            last_polls=last_polls,
+            last_step_outcome=last_step_outcome,
+            last_error_class=last_error_class,
+            task_queues=task_queues,
+            unchecked_polls=unchecked_polls,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _write_health_file(
+    path: Path,
+    *,
+    preflight_ok: bool,
+    dependencies: dict[str, bool],
+    last_polls: dict[str, datetime | None] | None,
+    last_step_outcome: str | None,
+    last_error_class: str | None,
+    task_queues: list[str] | None,
+    unchecked_polls: list[str] | None,
+) -> None:
     temp_path: str | None = None
     try:
         if type(preflight_ok) is not bool or not isinstance(dependencies, dict):
             raise ValueError("invalid preflight")
-        if len(dependencies) > 32 or any(
-            not isinstance(name, str) or not _NAME.fullmatch(name) or type(value) is not bool
-            for name, value in dependencies.items()
-        ):
+        if len(dependencies) > _MAX_NAMES:
             raise ValueError("invalid dependencies")
+        checks: dict[str, bool] = {}
+        for name, value in dependencies.items():
+            if type(value) is not bool:
+                raise ValueError("invalid dependencies")
+            key = name_or_other(name)
+            checks[key] = checks.get(key, True) and value
         if last_step_outcome is not None and last_step_outcome not in STEP_OUTCOMES:
             raise ValueError("invalid step outcome")
-        if last_error_class is not None and (
-            not isinstance(last_error_class, str) or not _NAME.fullmatch(last_error_class)
-        ):
-            raise ValueError("invalid error class")
+        if last_error_class is not None:
+            last_error_class = name_or_other(last_error_class)
         if last_polls is not None and not isinstance(last_polls, dict):
             raise ValueError("invalid polls")
-        polls: dict[str, str | None] = {}
-        for name, value in (last_polls or {}).items():
-            if not isinstance(name, str) or not _NAME.fullmatch(name):
-                raise ValueError("invalid queue")
-            if value is not None:
-                if (
-                    not isinstance(value, datetime)
-                    or value.tzinfo is None
-                    or value.utcoffset() is None
-                ):
-                    raise ValueError("invalid poll timestamp")
-                polls[name] = value.astimezone(UTC).isoformat()
-            else:
-                polls[name] = None
-        if len(polls) > 32:
+        if len(last_polls or {}) > _MAX_NAMES:
             raise ValueError("too many queues")
+        moments: dict[str, datetime | None] = {}
+        for name, moment in (last_polls or {}).items():
+            if moment is not None and (
+                not isinstance(moment, datetime)
+                or moment.tzinfo is None
+                or moment.utcoffset() is None
+            ):
+                raise ValueError("invalid poll timestamp")
+            queue = name_or_other(name)
+            if queue in moments:
+                # Queues that share the name Other keep the older poll: never claim progress.
+                earlier = moments[queue]
+                moment = None if earlier is None or moment is None else min(earlier, moment)
+            moments[queue] = moment
+        polls = {
+            queue: None if value is None else value.astimezone(UTC).isoformat()
+            for queue, value in moments.items()
+        }
         report: dict[str, Any] = {
             "schema_version": "vmp.worker-health.v1",
             "updated_at": datetime.now(UTC).isoformat(),
             "preflight_ok": preflight_ok,
-            "dependencies": dependencies,
+            "dependencies": checks,
             "last_polls": polls,
             "last_step_outcome": last_step_outcome,
             "last_error_class": last_error_class,
         }
         if task_queues is not None:
-            if (
-                not isinstance(task_queues, list)
-                or len(task_queues) > 32
-                or not all(isinstance(q, str) and _NAME.fullmatch(q) for q in task_queues)
-            ):
-                raise ValueError("invalid queues")
-            report["task_queues"] = list(task_queues)
+            report["task_queues"] = _names(task_queues, "invalid queues")
         if unchecked_polls is not None:
-            if (
-                not isinstance(unchecked_polls, list)
-                or len(unchecked_polls) > 32
-                or not all(isinstance(q, str) and _NAME.fullmatch(q) for q in unchecked_polls)
-            ):
-                raise ValueError("invalid unchecked queues")
-            report[UNCHECKED_POLLS] = sorted(set(unchecked_polls))
+            report[UNCHECKED_POLLS] = sorted(_names(unchecked_polls, "invalid unchecked queues"))
         encoded = json.dumps(report, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > _MAX_BYTES:
             raise ValueError("health report too large")
@@ -106,9 +138,6 @@ def write_health_file(
             stream.flush()
         os.replace(temp_path, path)
         temp_path = None
-        return True
-    except Exception:
-        return False
     finally:
         if temp_path is not None:
             with suppress(OSError):
@@ -116,7 +145,11 @@ def write_health_file(
 
 
 class LocalHealthReporter:
-    """Refresh a local status file without blocking a worker or requiring VMP."""
+    """Refresh a local status file without blocking a worker or requiring VMP.
+
+    A write that starts failing is logged once with its error class, and its
+    recovery once, so a file the charm reads as stale has a cause in the logs.
+    """
 
     def __init__(
         self, path: Path, snapshot: Callable[[], dict[str, Any]], *, interval_seconds: float = 60
@@ -132,6 +165,7 @@ class LocalHealthReporter:
         self._pending = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._failing = False
 
     def write_once(self) -> bool:
         """Write only the documented, validated content-free health fields."""
@@ -149,7 +183,7 @@ class LocalHealthReporter:
                     queue: datetime.fromisoformat(value) if isinstance(value, str) else value
                     for queue, value in polls.items()
                 }
-            return write_health_file(
+            _write_health_file(
                 self._path,
                 preflight_ok=report["preflight_ok"],
                 dependencies=report["dependencies"],
@@ -159,8 +193,19 @@ class LocalHealthReporter:
                 task_queues=report.get("task_queues"),
                 unchecked_polls=report.get(UNCHECKED_POLLS),
             )
-        except Exception:
+        except Exception as exc:
+            if not self._failing:
+                self._failing = True
+                logger.warning(
+                    "Worker health file is not being updated",
+                    extra={"error.class": type(exc).__name__},
+                )
             return False
+        else:
+            if self._failing:
+                self._failing = False
+                logger.info("Worker health file is being updated again")
+            return True
         finally:
             self._write_lock.release()
 

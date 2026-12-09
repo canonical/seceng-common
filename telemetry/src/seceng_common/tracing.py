@@ -16,7 +16,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 from opentelemetry import context, trace
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -31,6 +31,7 @@ from seceng_common.export_metrics import exports
 from seceng_common.genai import RecordedModelCalls
 from seceng_common.schema import operational_attributes
 from seceng_common.scrubber import Scrubber
+from seceng_common.vmp_http import NoRedirect
 from seceng_common.worker_io import worker_io_tracing
 
 _SAFE_NAME = re.compile(r"[a-z][a-z0-9_. -]{0,99}\Z")
@@ -40,13 +41,6 @@ _ENUM_ATTRIBUTES = frozenset({"vmp.product", "vmp.pipeline", "vmp.env", "vmp.sch
 _COUNT_ATTRIBUTES = frozenset(
     {"vmp.run_number", "vmp.occurrence", "vmp.attempt", "vmp.layer_index", "llm.seq"}
 )
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(
-        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
-    ) -> None:
-        return None
 
 
 class LocalSpanExporter(SpanExporter):
@@ -77,7 +71,7 @@ class LocalSpanExporter(SpanExporter):
             raise ValueError("invalid collector address or timeout")
         self._endpoint = endpoint
         self._timeout = timeout
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self._opener = build_opener(ProxyHandler({}), NoRedirect())
         self._lock = threading.Lock()
         self._failed_batches = 0
         exports.observe("otlp", 0, 0)

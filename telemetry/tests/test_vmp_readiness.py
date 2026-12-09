@@ -69,7 +69,8 @@ def test_probe_keeps_vmp_answers_and_smooths_only_probe_failures():
         assert probe.dependencies() == {"database": True, "s3": False}
         assert probe.dependencies() == {"database": True, "s3": False}
         replies.append((503, b""))
-        assert probe.dependencies() == {"database": False, "s3": False}
+        # An unreachable VMP says nothing about its database or S3: both are unknown again.
+        assert probe.dependencies() == {}
     finally:
         server.shutdown()
         server.server_close()
@@ -95,3 +96,14 @@ def test_cidr_no_proxy_bypasses_the_environment_proxy(monkeypatch):
     assert proxies(reporter._opener) == []
     probe = DependencyProbe(ENDPOINT, "dummy-token")
     assert proxies(probe._opener) == []
+
+
+def test_every_vmp_request_shares_one_redirect_refusal():
+    from seceng_common import dependencies, heartbeat, tracing, vmp_http
+
+    for module in (dependencies, heartbeat, tracing):
+        assert not hasattr(module, "_NoRedirect")
+    probe = DependencyProbe(ENDPOINT, "dummy-token")
+    reporter = HeartbeatReporter(ENDPOINT, "dummy-token", lambda: {})
+    for opener in (probe._opener, reporter._opener):
+        assert any(isinstance(handler, vmp_http.NoRedirect) for handler in opener.handlers)
