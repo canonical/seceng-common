@@ -129,3 +129,16 @@ def test_an_invalid_interval_is_never_written(tmp_path):
             path, preflight_ok=True, dependencies={}, update_interval_seconds=invalid
         )
     assert not path.exists()
+
+
+def test_the_file_counts_the_activities_running_now(tmp_path):
+    path = tmp_path / "health.json"
+    report = {"preflight_ok": True, "dependencies": {}, "in_flight": 3}
+    reporter = LocalHealthReporter(path, lambda: report)
+    assert reporter.write_once()
+    # A charm shows the count while the worker drains for a restart.
+    assert json.loads(path.read_text())["in_flight"] == 3
+    for invalid in (-1, True, 2**31, "3"):
+        report["in_flight"] = invalid
+        assert not reporter.write_once()
+        assert json.loads(path.read_text())["in_flight"] == 3

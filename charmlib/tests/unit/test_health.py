@@ -9,7 +9,7 @@ import pathlib
 import ops
 import pytest
 
-from charmlibs.seceng.health import UNCHECKED_POLL_STATUS, status_from_health_file
+from charmlibs.seceng.health import UNCHECKED_POLL_STATUS, activities_in_flight, status_from_health_file
 
 NOW = datetime.datetime(2026, 11, 18, 12, 0, tzinfo=datetime.UTC)
 
@@ -177,3 +177,22 @@ def test_staleness_follows_the_writers_own_interval(tmp_path: pathlib.Path) -> N
     for invalid in (0, -1, 86401, 1.5, '60', True):
         path.write_text(json.dumps(_report(update_interval_seconds=invalid)))
         assert _status(path) == ops.WaitingStatus('worker health is unavailable')
+
+
+def test_the_activities_a_draining_worker_runs_are_read_from_a_current_file(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    age = datetime.timedelta(minutes=3)
+    assert activities_in_flight(path, max_age=age, now=NOW) is None
+    path.write_text(json.dumps(_report(in_flight=2)))
+    assert activities_in_flight(path, max_age=age, now=NOW) == 2
+    for updates in (
+        {'in_flight': -1},
+        {'in_flight': True},
+        {},
+        {'in_flight': 2, 'updated_at': (NOW - 2 * age).isoformat()},
+        {'in_flight': 2, 'schema_version': 'other'},
+    ):
+        path.write_text(json.dumps(_report(**updates)))
+        assert activities_in_flight(path, max_age=age, now=NOW) is None
+    path.write_text('{')
+    assert activities_in_flight(path, max_age=age, now=NOW) is None

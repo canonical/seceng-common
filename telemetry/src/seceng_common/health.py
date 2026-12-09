@@ -43,6 +43,7 @@ def write_health_file(
     task_queues: list[str] | None = None,
     unchecked_polls: list[str] | None = None,
     update_interval_seconds: int | None = None,
+    in_flight: int | None = None,
 ) -> bool:
     """Publish a content-free snapshot; failure never propagates to the worker.
 
@@ -52,7 +53,8 @@ def write_health_file(
     A queue, dependency or error class the shared name grammar refuses is
     written as ``Other``, so one odd name never stops the file updating.
     ``update_interval_seconds`` tells the charm how often to expect a write: it
-    reads the file as stale after three intervals.
+    reads the file as stale after three intervals. ``in_flight`` counts the
+    activities running now, which a charm shows while the worker drains.
     """
     try:
         _write_health_file(
@@ -65,6 +67,7 @@ def write_health_file(
             task_queues=task_queues,
             unchecked_polls=unchecked_polls,
             update_interval_seconds=update_interval_seconds,
+            in_flight=in_flight,
         )
         return True
     except Exception:
@@ -82,6 +85,7 @@ def _write_health_file(
     task_queues: list[str] | None,
     unchecked_polls: list[str] | None,
     update_interval_seconds: int | None = None,
+    in_flight: int | None = None,
 ) -> None:
     temp_path: str | None = None
     try:
@@ -134,6 +138,10 @@ def _write_health_file(
             report["task_queues"] = _names(task_queues, "invalid queues")
         if unchecked_polls is not None:
             report[UNCHECKED_POLLS] = sorted(_names(unchecked_polls, "invalid unchecked queues"))
+        if in_flight is not None:
+            if type(in_flight) is not int or not 0 <= in_flight <= 2**31 - 1:
+                raise ValueError("invalid in-flight count")
+            report["in_flight"] = in_flight
         if update_interval_seconds is not None:
             if (
                 type(update_interval_seconds) is not int
@@ -205,6 +213,7 @@ class LocalHealthReporter:
                 task_queues=report.get("task_queues"),
                 unchecked_polls=report.get(UNCHECKED_POLLS),
                 update_interval_seconds=min(86400, math.ceil(self._interval)),
+                in_flight=report.get("in_flight"),
             )
         except Exception as exc:
             if not self._failing:
