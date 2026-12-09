@@ -33,30 +33,20 @@ _SUPPRESSED = "log lines suppressed"
 logger = logging.getLogger(__name__)
 
 
-_WORKER_COMPONENTS = frozenset(
-    {
-        "worker",
-        "seceng-relay",
-        "patch-orchestrator",
-        "intake-agent",
-        "patch-fetcher",
-        "code-fetcher",
-        "code-forensics",
-        "backporting",
-        "patch-review",
-        "build",
-        "patch-applier",
-        "publishing-agent",
-    }
-)
+#: A component names one process kind in the drop counts' ``component`` label.
+_COMPONENT = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
+#: Distinct components one process may count, bounding that label.
+_MAX_COMPONENTS = 16
 
 
 class _ComponentCounter(DeltaTotals[str]):
     """Retain counts across handler replacements and publish deltas to the active meter."""
 
     def bind(self, component: str) -> Callable[[int], None]:
-        if component not in _WORKER_COMPONENTS:
-            raise ValueError("unknown operational logging component")
+        if not isinstance(component, str) or not _COMPONENT.fullmatch(component):
+            raise ValueError("invalid operational logging component")
+        if self.total(component) is None and len(self.totals()) >= _MAX_COMPONENTS:
+            raise ValueError("too many operational logging components")
         self.add(component, 0)
         return partial(self.add, component)
 
@@ -271,6 +261,10 @@ def install_operational_logging(
     previous hooks. Loggers with their own handlers or ``propagate=False`` still
     bypass it: their number is logged once, as a warning, so the application can
     route them. Temporal's SDK loggers and literal messages are registered.
+    ``component`` is the caller's own name for this process (``web-api``,
+    ``sync-worker``, ...) in the dropped-field and blanked-message counts: any
+    lowercase name of ``[a-z][a-z0-9-]`` up to 63 characters, and at most 16
+    per process.
     """
     logger_names = (
         logger_names

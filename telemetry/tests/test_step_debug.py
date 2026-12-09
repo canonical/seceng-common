@@ -13,27 +13,32 @@ from seceng_common.scrubber import Scrubber
 from seceng_common.step_debug import record_debug_pickup
 
 
-def test_only_live_dispatch_emits_queue_latency_during_concurrent_pickups():
+def test_only_vmps_live_answer_for_this_step_emits_queue_latency_during_concurrent_pickups():
+    """VMP's authenticated pickup answer authorizes: its debug flag and the step it names.
+
+    The dispatch is not consulted, so a renamed activity or a plain activity ID
+    still gets its debug lines, and an answer that differs gets none.
+    """
     root = logging.getLogger()
     original_handlers, original_level = root.handlers[:], root.level
     stream = io.StringIO()
     handler = install_operational_logging(
-        Scrubber(), logger_names=set(), messages=set(), stream=stream, lines_per_second=1
+        Scrubber(), logger_names=set(), messages=set(), stream=stream, lines_per_second=10
     )
     ordinary_stream = io.StringIO()
     ordinary_handler = logging.StreamHandler(ordinary_stream)
     root.addHandler(ordinary_handler)
     ready = asyncio.Event()
-    enabled_step, enabled_run = str(uuid4()), str(uuid4())
+    debug_id_step, debug_id_run = str(uuid4()), str(uuid4())
+    plain_step, plain_run = str(uuid4()), str(uuid4())
 
-    async def simulate(*, step, run, live, dispatch, mismatch=False):
-        execution = str(uuid4())
+    async def simulate(*, step, run, live, activity_id, activity_type, mismatch=False):
         env = ActivityEnvironment()
         env.info = replace(
             env.info,
-            workflow_run_id=execution,
-            activity_type="build_activity",
-            activity_id=f"debug-{run}-{step}" if dispatch else "1",
+            workflow_run_id=str(uuid4()),
+            activity_type=activity_type,
+            activity_id=activity_id,
             started_time=env.info.current_attempt_scheduled_time + timedelta(seconds=3),
         )
         response = {
@@ -51,31 +56,54 @@ def test_only_live_dispatch_emits_queue_latency_during_concurrent_pickups():
             if mismatch:
                 for key, wrong in [
                     ("step_uid", str(uuid4())),
-                    ("run_id", str(uuid4())),
-                    ("stage", "code_fetcher"),
+                    ("run_id", "not-a-run-id"),
                     ("debug", "true"),
                 ]:
                     record_debug_pickup(step, {**response, key: wrong})
+                record_debug_pickup(step.upper(), {**response, "step_uid": step.upper()})
             else:
                 record_debug_pickup(step, response)
-                record_debug_pickup(step, response)  # same rate budget
 
         await env.run(pickup)
 
     async def run_all():
         tasks = [
             asyncio.create_task(
-                simulate(step=enabled_step, run=enabled_run, live=True, dispatch=True)
+                simulate(
+                    step=debug_id_step,
+                    run=debug_id_run,
+                    live=True,
+                    activity_id=f"debug-{debug_id_run}-{debug_id_step}",
+                    activity_type="build_activity",
+                )
             ),
+            # A plain activity ID of a renamed activity type: VMP's answer alone decides.
             asyncio.create_task(
-                simulate(step=str(uuid4()), run=str(uuid4()), live=False, dispatch=True)
-            ),
-            asyncio.create_task(
-                simulate(step=str(uuid4()), run=str(uuid4()), live=True, dispatch=False)
+                simulate(
+                    step=plain_step,
+                    run=plain_run,
+                    live=True,
+                    activity_id="1",
+                    activity_type="renamed_build_activity",
+                )
             ),
             asyncio.create_task(
                 simulate(
-                    step=str(uuid4()), run=str(uuid4()), live=True, dispatch=True, mismatch=True
+                    step=str(uuid4()),
+                    run=str(uuid4()),
+                    live=False,
+                    activity_id="2",
+                    activity_type="build_activity",
+                )
+            ),
+            asyncio.create_task(
+                simulate(
+                    step=str(uuid4()),
+                    run=str(uuid4()),
+                    live=True,
+                    activity_id="3",
+                    activity_type="build_activity",
+                    mismatch=True,
                 )
             ),
         ]
@@ -85,27 +113,41 @@ def test_only_live_dispatch_emits_queue_latency_during_concurrent_pickups():
 
     try:
         asyncio.run(run_all())
-        record_debug_pickup(enabled_step, {"debug": True})  # outside an activity
+        record_debug_pickup(debug_id_step, {"debug": True})  # outside an activity
         assert root.level == logging.INFO
         assert ordinary_stream.getvalue() == ""
         handler.close()
-        event, suppressed = map(json.loads, stream.getvalue().splitlines())
-        assert event.pop("timestamp")
-        assert event == {
-            "level": "DEBUG",
-            "logger": "seceng.step_debug",
-            "message": "step activity queue wait",
-            "vmp.schema_version": "1",
-            "vmp.run_id": enabled_run,
-            "vmp.step_uid": enabled_step,
-            "duration_seconds": 3.0,
-        }
-        assert suppressed["message"] == "log lines suppressed" and suppressed["count"] == 1
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        for event in events:
+            assert event.pop("timestamp")
+        assert sorted(events, key=lambda event: event["vmp.step_uid"]) == sorted(
+            (
+                {
+                    "level": "DEBUG",
+                    "logger": "seceng.step_debug",
+                    "message": "step activity queue wait",
+                    "vmp.schema_version": "1",
+                    "vmp.run_id": run,
+                    "vmp.step_uid": step,
+                    "duration_seconds": 3.0,
+                }
+                for step, run in ((debug_id_step, debug_id_run), (plain_step, plain_run))
+            ),
+            key=lambda event: event["vmp.step_uid"],
+        )
+        assert "private" not in stream.getvalue()
     finally:
         root.handlers[:] = original_handlers
         root.setLevel(original_level)
         handler.close()
         ordinary_handler.close()
+
+
+def test_the_dispatch_rosters_are_gone():
+    from seceng_common import step_debug
+
+    assert not hasattr(step_debug, "debug_activity_id")
+    assert not hasattr(step_debug, "_ACTIVITY")
 
 
 def test_later_fixed_calls_follow_only_the_authorized_activity_and_expire(monkeypatch):

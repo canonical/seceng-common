@@ -290,3 +290,60 @@ def test_the_one_remaining_private_httpx_hook_still_exists_in_the_pinned_version
 
     parameters = list(inspect.signature(httpx.Client._send_single_request).parameters)
     assert parameters == ["self", "request"]
+
+
+@pytest.fixture
+def default_rosters(monkeypatch):
+    """Restore the module's rosters after a test configures its own."""
+    from seceng_common import worker_io
+
+    monkeypatch.setattr(worker_io, "_VERBS", worker_io._VERBS)
+    monkeypatch.setattr(worker_io, "_STEP_PATH", worker_io._STEP_PATH)
+    return worker_io
+
+
+def test_a_consumer_names_its_own_commands_and_step_routes(default_rosters):
+    worker_io = default_rosters
+    assert worker_io._http_path("/api/v1/pipeline/steps/abc/transcript").endswith("/transcript")
+    assert worker_io._http_path("/api/v1/pipeline/steps/abc/verdict") is None
+    worker_io.configure_worker_io(
+        verbs={**worker_io.DEFAULT_VERBS, "dpkg-source": {"-x", "--before-build"}},
+        step_routes=[*worker_io.DEFAULT_STEP_ROUTES, "verdict", "review/notes"],
+    )
+    assert worker_io._http_path("/api/v1/pipeline/steps/abc/verdict") == (
+        "/api/v1/pipeline/steps/{step_uid}/verdict"
+    )
+    assert worker_io._http_path("/api/v1/pipeline/steps/abc/review/notes").endswith("/review/notes")
+    assert "dpkg-source" in worker_io._VERBS and "git" in worker_io._VERBS
+    worker_io.configure_worker_io(verbs={"git": {"apply"}})
+    assert set(worker_io._VERBS) == {"git"}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"verbs": {"git": "apply"}},
+        {"verbs": {"Git Tool": {"apply"}}},
+        {"verbs": {"git": {"apply --private-arg value"}}},
+        {"step_routes": []},
+        {"step_routes": "transcript"},
+        {"step_routes": ["../escape"]},
+        {"step_routes": ["{step_uid}"]},
+    ],
+)
+def test_rosters_are_bounded_tokens_never_free_text(default_rosters, options):
+    worker_io = default_rosters
+    before = (worker_io._VERBS, worker_io._STEP_PATH)
+    with pytest.raises(ValueError):
+        worker_io.configure_worker_io(**options)
+    assert before == (worker_io._VERBS, worker_io._STEP_PATH)
+
+
+def test_todays_rosters_are_the_defaults():
+    from seceng_common import worker_io
+
+    assert worker_io._VERBS is worker_io.DEFAULT_VERBS
+    assert "-C" not in worker_io.DEFAULT_VERBS["git"]
+    assert (
+        worker_io._step_path(worker_io.DEFAULT_STEP_ROUTES).pattern == worker_io._STEP_PATH.pattern
+    )

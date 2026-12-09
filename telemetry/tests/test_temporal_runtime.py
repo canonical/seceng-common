@@ -112,8 +112,9 @@ def test_native_listener_counts_early_and_concurrent_fields_without_content(monk
     root = logging.getLogger()
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", root.level)
-    with pytest.raises(ValueError, match="unknown operational logging component"):
-        counter.bind("private-deployment")
+    for invalid in ("Private Deployment", "", "9-starts-with-a-digit", "x" * 64):
+        with pytest.raises(ValueError, match="invalid operational logging component"):
+            counter.bind(invalid)
     handler = operational_logging.install_operational_logging(
         Scrubber([]),
         messages={"event"},

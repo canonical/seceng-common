@@ -6,6 +6,8 @@ import logging
 import sys
 import time
 
+import pytest
+
 from seceng_common.operational_logging import (
     OperationalFormatter,
     RateLimitedHandler,
@@ -381,3 +383,31 @@ def test_blanked_messages_are_counted_per_component():
         handler.close()
         root.handlers = saved[0]
         root.setLevel(saved[1])
+
+
+def test_a_consumer_names_its_own_component_without_a_sink(monkeypatch):
+    """Services on no roster in the library pass their own name."""
+    from seceng_common import operational_logging
+
+    counter = operational_logging._ComponentCounter()
+    blanks = operational_logging._ComponentCounter()
+    monkeypatch.setattr(operational_logging, "log_field_drops", counter)
+    monkeypatch.setattr(operational_logging, "log_message_blanks", blanks)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(root, "level", root.level)
+    for component in ("web-api", "sync-worker"):
+        handler = operational_logging.install_operational_logging(
+            Scrubber([]),
+            messages=set(),
+            logger_names=set(),
+            lines_per_second=10,
+            stream=io.StringIO(),
+            component=component,
+        )
+        handler.close()
+        assert counter.count(component) == 0 and blanks.count(component) == 0
+    for name in range(14):
+        counter.bind(f"component-{name}")
+    with pytest.raises(ValueError, match="too many"):
+        counter.bind("one-more")

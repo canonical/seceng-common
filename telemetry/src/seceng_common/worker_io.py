@@ -7,10 +7,11 @@ import re
 import subprocess
 import threading
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -23,48 +24,118 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span, Tracer
 
 _active: ContextVar[Tracer | None] = ContextVar("seceng_worker_io_tracing", default=None)
-#: The step routes the VMP API serves.
-_STEP_PATH = re.compile(
-    r"/api/v1/pipeline/steps/[^/]+/(?P<route>status|start|input|output|evidence|artifacts"
-    r"|artifacts/register|transcript|token)$"
+#: The step routes the VMP API serves, after ``/api/v1/pipeline/steps/{step_uid}/``.
+DEFAULT_STEP_ROUTES: tuple[str, ...] = (
+    "status",
+    "start",
+    "input",
+    "output",
+    "evidence",
+    "artifacts",
+    "artifacts/register",
+    "transcript",
+    "token",
 )
 _RELAY_PATHS = {"/api/v1/models", "/api/v1/chat/completions", "/api/v1/responses"}
-_VERBS = {
-    "git": {
-        "add",
-        "apply",
-        "checkout",
-        "clone",
-        "commit",
-        "diff",
-        "fetch",
-        "init",
-        "log",
-        "ls-remote",
-        "rev-parse",
-        "show",
-        "status",
-        "worktree",
-    },
-    "quilt": {"applied", "diff", "import", "new", "pop", "push", "refresh", "series", "top"},
-    "sbuild": set(),
-    "shred": {"--iterations=1"},
-    "lxc": {
-        "config",
-        "delete",
-        "exec",
-        "file",
-        "image",
-        "info",
-        "init",
-        "launch",
-        "list",
-        "publish",
-        "query",
-        "start",
-        "stop",
-    },
-}
+#: The executables whose commands get spans, and the literal verbs a span names.
+DEFAULT_VERBS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "git": frozenset(
+            {
+                "add",
+                "apply",
+                "checkout",
+                "clone",
+                "commit",
+                "diff",
+                "fetch",
+                "init",
+                "log",
+                "ls-remote",
+                "rev-parse",
+                "show",
+                "status",
+                "worktree",
+            }
+        ),
+        "quilt": frozenset(
+            {"applied", "diff", "import", "new", "pop", "push", "refresh", "series", "top"}
+        ),
+        "sbuild": frozenset(),
+        "shred": frozenset({"--iterations=1"}),
+        "lxc": frozenset(
+            {
+                "config",
+                "delete",
+                "exec",
+                "file",
+                "image",
+                "info",
+                "init",
+                "launch",
+                "list",
+                "publish",
+                "query",
+                "start",
+                "stop",
+            }
+        ),
+    }
+)
+_BINARY = re.compile(r"[a-z0-9][a-z0-9._+-]{0,63}\Z")
+_VERB = re.compile(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._=+-]{0,63}\Z")
+_ROUTE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}(?:/[a-z0-9][a-z0-9-]{0,31}){0,3}\Z")
+
+
+def _step_path(routes: Iterable[str]) -> re.Pattern[str]:
+    names = "|".join(re.escape(route) for route in sorted(routes, key=len, reverse=True))
+    return re.compile(rf"/api/v1/pipeline/steps/[^/]+/(?P<route>{names})$")
+
+
+_STEP_PATH = _step_path(DEFAULT_STEP_ROUTES)
+_VERBS: Mapping[str, frozenset[str]] = DEFAULT_VERBS
+
+
+def configure_worker_io(
+    *,
+    verbs: Mapping[str, Iterable[str]] | None = None,
+    step_routes: Iterable[str] | None = None,
+) -> None:
+    """Name this worker's own commands and VMP step routes, once at start-up.
+
+    ``verbs`` maps each executable whose commands get a span to the literal
+    verbs a span may name; ``step_routes`` lists the routes under
+    ``/api/v1/pipeline/steps/{step_uid}/`` a VMP span names and a trace context
+    may be refined for. Either replaces its default (:data:`DEFAULT_VERBS`,
+    :data:`DEFAULT_STEP_ROUTES`); extend a default to keep it. Every name is a
+    bounded token, so a span never carries free text.
+    """
+    global _STEP_PATH, _VERBS
+    if verbs is not None:
+        if isinstance(verbs, (str, bytes)) or len(verbs) > 32:
+            raise ValueError("invalid command verbs")
+        table: dict[str, frozenset[str]] = {}
+        for binary, names in verbs.items():
+            values = frozenset(names) if not isinstance(names, (str, bytes)) else None
+            if (
+                not isinstance(binary, str)
+                or not _BINARY.fullmatch(binary)
+                or values is None
+                or len(values) > 64
+                or not all(isinstance(v, str) and _VERB.fullmatch(v) for v in values)
+            ):
+                raise ValueError("invalid command verbs")
+            table[binary] = values
+        _VERBS = MappingProxyType(table)
+    if step_routes is not None:
+        routes = tuple(step_routes) if not isinstance(step_routes, (str, bytes)) else ()
+        if (
+            not routes
+            or len(routes) > 64
+            or not all(isinstance(r, str) and _ROUTE.fullmatch(r) for r in routes)
+        ):
+            raise ValueError("invalid step routes")
+        _STEP_PATH = _step_path(routes)
 
 
 def current_worker_tracer() -> Tracer | None:
