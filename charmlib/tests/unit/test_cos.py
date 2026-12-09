@@ -120,3 +120,34 @@ def test_the_release_status_can_require_every_queue_to_be_polled(
         'worker has not polled its queues'
     )
     assert isinstance(status(), ops.UnknownStatus)
+
+
+def test_a_charm_that_leaves_the_relay_module_out_of_its_pack_still_registers(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Most charms prime charmlibs/seceng/relay.py out: COS must not import it for them."""
+    import importlib
+
+    class Provider(ops.Object):
+        def __init__(self, charm: ops.CharmBase, **kwargs: Any) -> None:
+            super().__init__(charm, 'fixture-provider')
+
+    library = ModuleType('fixture')
+    monkeypatch.setattr(library, 'COSAgentProvider', Provider, raising=False)
+    monkeypatch.setattr(library, 'LIBAPI', 0, raising=False)
+    monkeypatch.setattr(library, 'LIBPATCH', 27, raising=False)
+    monkeypatch.setitem(sys.modules, 'charms.grafana_agent.v0.cos_agent', library)
+    # As if the pack left the module out: importing it fails.
+    monkeypatch.setitem(sys.modules, 'charmlibs.seceng.relay', None)
+    monkeypatch.delitem(sys.modules, 'charmlibs.seceng.cos')
+    cos = importlib.import_module('charmlibs.seceng.cos')
+
+    class Charm(ops.CharmBase):
+        def __init__(self, framework: ops.Framework) -> None:
+            super().__init__(framework)
+            self.cos_agent = cos.observe_release(
+                self, root=tmp_path, service=SystemDService('fixture-mirror'), worker=None, endpoints=[]
+            )
+
+    ctx = testing.Context(Charm, meta={'name': 'fixture', 'provides': {'cos-agent': {'interface': 'cos_agent'}}})
+    assert isinstance(ctx.run(ctx.on.update_status(), testing.State()).unit_status, ops.UnknownStatus)
