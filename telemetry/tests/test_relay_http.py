@@ -63,7 +63,7 @@ def test_absolute_or_authority_target_cannot_redirect_provider_key(target):
 
 def test_stream_is_forwarded_while_observer_records_scrubbed_exact_cost(tmp_path):
     spool = RelaySpool(tmp_path / "sandbox.jsonl", Scrubber(["host-secret"]), max_record_bytes=8192)
-    sink = AsyncRelaySpool(spool, queue_size=8, max_record_bytes=8192)
+    sink = AsyncRelaySpool(spool, max_record_bytes=8192)
     done = threading.Event()
     exchanges = []
     requests = []
@@ -133,3 +133,232 @@ def test_stream_is_forwarded_while_observer_records_scrubbed_exact_cost(tmp_path
     assert record["payload"]["generation_id"] == "header-id"
     assert record["payload"]["cost_usd"] == Decimal("0.000000000123456789")
     assert "host-secret" not in raw
+
+
+def _raw(path, request, *, half_close=False):
+    """Send raw bytes to a listener; return what it answers before closing."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wire:
+        wire.settimeout(5)
+        wire.connect(str(path))
+        wire.sendall(request)
+        if half_close:
+            wire.shutdown(socket.SHUT_WR)
+        answer = bytearray()
+        try:
+            while chunk := wire.recv(65536):
+                answer.extend(chunk)
+        except ConnectionResetError:
+            # A shed connection is closed with the request unread, after its answer.
+            if not answer:
+                raise
+        return bytes(answer)
+
+
+def _post(target, body=b'{"model":"m","messages":[]}', headers=b""):
+    return (
+        b"POST "
+        + target
+        + b" HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n"
+        + headers
+        + b"Content-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        b"/api/v1/./chat/completions",
+        b"/api/v1/x/../chat/completions",
+        b"/api/v1/chat/completion%73",
+        b"/api/v1//chat/completions",
+        b"/api/v1/chat/completions/.",
+    ],
+)
+def test_a_target_the_relay_would_normalise_is_refused_not_forwarded_unrecorded(target):
+    seen, observed = [], []
+
+    def factory(*args):
+        observed.append(args)
+
+    def upstream(request):
+        seen.append(request)
+        return httpx.Response(200, content=b"{}")
+
+    with model_relay(
+        api_key="host-secret", transport=httpx.MockTransport(upstream), observer_factory=factory
+    ) as path:
+        assert b" 400 " in _raw(path, _post(target))
+    assert seen == [] and observed == []
+
+
+def test_the_observer_is_given_the_canonical_path_it_was_chosen_for():
+    observed = []
+
+    def factory(method, target, *_rest):
+        observed.append((method, target))
+
+    with model_relay(
+        api_key="host-secret",
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=b"{}")),
+        observer_factory=factory,
+    ) as path:
+        assert b" 200 " in _raw(path, _post(b"/api/v1/responses?x=1"))
+        assert b" 200 " in _raw(path, b"GET /api/v1/models HTTP/1.1\r\nConnection: close\r\n\r\n")
+    assert observed == [("POST", "/api/v1/responses")]
+
+
+@pytest.mark.parametrize(
+    ("request_bytes", "status"),
+    [
+        # Content-Length promises more than the box sends before hanging up.
+        (b"POST /api/v1/chat/completions HTTP/1.1\r\nContent-Length: 1000\r\n\r\n0123456789", 400),
+        (b"POST /api/v1/chat/completions HTTP/1.1\r\nContent-Length: +1_0\r\n\r\n0123456789", 400),
+        (
+            b"POST /api/v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n"
+            b"Content-Length: 10\r\n\r\n0123456789",
+            400,
+        ),
+        (
+            b"POST /api/v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: identity\r\n"
+            b"Transfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n0123456789",
+            411,
+        ),
+    ],
+)
+def test_ambiguous_or_truncated_framing_is_refused(request_bytes, status):
+    seen = []
+
+    def upstream(request):
+        seen.append(request.read())
+        return httpx.Response(200)
+
+    with model_relay(api_key="host-secret", transport=httpx.MockTransport(upstream)) as path:
+        answer = _raw(path, request_bytes, half_close=True)
+    assert answer.startswith(b"HTTP/1.0 %d " % status) or b" %d " % status in answer[:20]
+    assert seen == []
+
+
+def test_every_connection_header_names_hop_by_hop_headers():
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        return httpx.Response(200, content=b"{}")
+
+    with model_relay(api_key="host-secret", transport=httpx.MockTransport(upstream)) as path:
+        _raw(
+            path,
+            _post(
+                b"/api/v1/models",
+                headers=b"Connection: X-First\r\nConnection: X-Secret\r\n"
+                b"X-First: a\r\nX-Secret: b\r\n",
+            ),
+        )
+    (request,) = seen
+    assert "x-first" not in request.headers and "x-secret" not in request.headers
+
+
+def test_a_body_too_large_to_parse_is_forwarded_unchanged_and_counted_as_dropped(tmp_path):
+    from seceng_common.relay.capture import RelayCapture
+    from seceng_common.relay.http import MAX_PARSED_REQUEST_BYTES
+
+    root = tmp_path / "step"
+    root.mkdir(mode=0o700)
+    spool = RelaySpool(root / "box.jsonl", Scrubber(["host-secret"]), max_record_bytes=8192)
+    sink = AsyncRelaySpool(spool, max_record_bytes=8192)
+    capture = RelayCapture(
+        sink,
+        role="reviewer",
+        conversation="review",
+        key_name="dev",
+        attempt=1,
+        max_active=4,
+        queue_size=8,
+        max_chunk_bytes=8192,
+        max_request_bytes=32 * 1024 * 1024,
+        max_response_bytes=8192,
+        max_event_bytes=8192,
+    )
+    body = b'{"model":"m","messages":[' + b"{}," * (MAX_PARSED_REQUEST_BYTES // 3) + b"{}]}"
+    assert len(body) > MAX_PARSED_REQUEST_BYTES
+    seen = []
+
+    def upstream(request):
+        seen.append(request.read())
+        return httpx.Response(200, content=b"{}")
+
+    with model_relay(
+        api_key="host-secret",
+        transport=httpx.MockTransport(upstream),
+        observer_factory=capture,
+        observer_drain_timeout=3,
+    ) as path:
+        assert b" 200 " in _raw(path, _post(b"/api/v1/chat/completions", body))
+    # Not parsed to ask for billed usage, and not parsed by the recorder.
+    assert seen == [body]
+    result = capture.close(3)
+    assert result.observed == 1 and result.dropped == 1
+
+
+def test_one_host_budget_bounds_every_listener_together():
+    from seceng_common.relay.http import HostBudget
+
+    entered, release = threading.Event(), threading.Event()
+
+    def upstream(request):
+        if request.url.path == "/api/v1/slow":
+            entered.set()
+            assert release.wait(5)
+        return httpx.Response(200, content=b"{}")
+
+    budget = HostBudget(max_connections=4, max_body_bytes=100)
+    transport = httpx.MockTransport(upstream)
+    with (
+        model_relay(api_key="k", transport=transport, budget=budget) as first,
+        model_relay(api_key="k", transport=transport, budget=budget) as second,
+    ):
+        held = threading.Thread(target=_raw, args=(first, _post(b"/api/v1/slow", b"x" * 80)))
+        held.start()
+        try:
+            assert entered.wait(5)
+            # The other listener has its own connection slots, but not its own bytes.
+            assert b" 503 " in _raw(second, _post(b"/api/v1/models", b"y" * 50))
+            assert b" 200 " in _raw(second, _post(b"/api/v1/models", b"y" * 20))
+        finally:
+            release.set()
+            held.join(5)
+        assert b" 200 " in _raw(second, _post(b"/api/v1/models", b"y" * 50))
+    connections = HostBudget(max_connections=1, max_body_bytes=1000)
+    entered.clear()
+    release.clear()
+    with (
+        model_relay(api_key="k", transport=transport, budget=connections) as first,
+        model_relay(api_key="k", transport=transport, budget=connections) as second,
+    ):
+        held = threading.Thread(target=_raw, args=(first, _post(b"/api/v1/slow")))
+        held.start()
+        try:
+            assert entered.wait(5)
+            assert b" 503 " in _raw(second, _post(b"/api/v1/models"))
+        finally:
+            release.set()
+            held.join(5)
+
+
+def test_a_failing_span_factory_is_logged_and_never_alters_forwarding(caplog):
+    def broken():
+        raise RuntimeError("tracing down")
+
+    with (
+        caplog.at_level("WARNING", logger="seceng_common.relay.http"),
+        model_relay(
+            api_key="k",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=b"{}")),
+            span_factory=broken,
+        ) as path,
+    ):
+        assert b" 200 " in _raw(path, _post(b"/api/v1/models"))
+    assert "model relay: request span unavailable" in caplog.messages

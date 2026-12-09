@@ -6,6 +6,12 @@ import re
 from typing import Any
 
 _TRACEPARENT = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})\Z")
+_SPAN_ID = re.compile(r"(?!0{16})[0-9a-f]{16}\Z")
+
+
+def valid_span_id(value: Any) -> bool:
+    """Whether a value is a nonzero, lowercase 16-digit hex span ID."""
+    return isinstance(value, str) and _SPAN_ID.fullmatch(value) is not None
 
 
 def valid_traceparent(value: Any) -> str | None:

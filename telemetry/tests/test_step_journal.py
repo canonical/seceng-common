@@ -24,7 +24,7 @@ def test_scrubbed_journal_merges_with_relay_calls_before_sequence_and_ack(tmp_pa
     scrubber = Scrubber(["fixture-secret"])
     direct = RelaySpool(step / "agent.jsonl", scrubber, max_record_bytes=8192)
     journal = StepJournal(
-        AsyncRelaySpool(direct, queue_size=8, max_record_bytes=8192), scrubber, max_string_bytes=16
+        AsyncRelaySpool(direct, max_record_bytes=8192), scrubber, max_string_bytes=16
     )
     assert journal.emit(
         "tool_result",
@@ -89,7 +89,6 @@ def test_journal_counts_invalid_and_oversized_records_without_raising(tmp_path):
     scrubber = Scrubber()
     sink = AsyncRelaySpool(
         RelaySpool(directory / "step.jsonl", scrubber, max_record_bytes=256),
-        queue_size=4,
         max_record_bytes=256,
     )
     journal = StepJournal(sink, scrubber, max_string_bytes=512)

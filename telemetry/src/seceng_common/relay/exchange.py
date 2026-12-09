@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
-import json
 import math
-import re
 import time
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from seceng_common.genai import model_response_failed
-from seceng_common.json_codec import dumps
+from seceng_common.json_codec import dumps, loads
 from seceng_common.relay.chat_stream import ChatStreamAssembler
+from seceng_common.relay.http import CLIENT_DISCONNECTED
 from seceng_common.relay.responses_stream import ResponsesStreamAssembler
-from seceng_common.relay.sse import _constant, _number, _unique_object
 from seceng_common.scrubber import _sensitive_key
-from seceng_common.trace_context import valid_traceparent
+from seceng_common.trace_context import valid_span_id, valid_traceparent
 
 
 class SpoolSink(Protocol):
     def submit(self, record: bytes) -> bool: ...
 
 
+class RecordSink(Protocol):
+    """A sink that takes the built record itself, without serialising it first.
+
+    ``size`` estimates the record's bytes, so a bounded queue can charge it.
+    """
+
+    def submit_record(self, record: dict[str, Any], size: int | None = None) -> bool: ...
+
+
 def _json_object(raw: bytes) -> dict[str, Any]:
-    value = json.loads(
-        raw, parse_float=_number, parse_constant=_constant, object_pairs_hook=_unique_object
-    )
+    value = loads(raw)
     if not isinstance(value, dict):
         raise ValueError("expected object")
     return value
@@ -47,8 +52,8 @@ class RelayExchange:
     """Capture one request and response; errors never affect forwarded bytes.
 
     The caller forwards original bytes and independently feeds copies here.
-    The sink must be a bounded asynchronous spool with a scrubber. This
-    observer is not yet wired to the relay's HTTP or control service.
+    The sink must be a bounded asynchronous spool with a scrubber; one with
+    ``submit_record`` receives the record as built.
     """
 
     def __init__(
@@ -58,7 +63,7 @@ class RelayExchange:
         api: str,
         role: str,
         conversation: str,
-        sink: SpoolSink,
+        sink: SpoolSink | RecordSink,
         max_request_bytes: int,
         max_response_bytes: int,
         max_event_bytes: int,
@@ -103,14 +108,7 @@ class RelayExchange:
                 or (key_name is not None and not isinstance(key_name, str))
                 or (provider is not None and not isinstance(provider, str))
                 or (attempt is not None and (type(attempt) is not int or attempt < 0))
-                or (
-                    parent_span_id is not None
-                    and (
-                        not isinstance(parent_span_id, str)
-                        or re.fullmatch(r"[0-9a-f]{16}", parent_span_id) is None
-                        or parent_span_id == "0000000000000000"
-                    )
-                )
+                or (parent_span_id is not None and not valid_span_id(parent_span_id))
                 or not isinstance(self._when, datetime)
                 or self._when.utcoffset() is None
             ):
@@ -172,7 +170,10 @@ class RelayExchange:
             ended = finished_at or datetime.now(UTC)
             if not isinstance(ended, datetime) or ended.utcoffset() is None:
                 raise ValueError
-            failed = error_class or (
+            # The provider finished a call the box never fully received: it is
+            # billed, so its response is kept, and the record says so.
+            disconnected = error_class == CLIENT_DISCONNECTED
+            failed = (None if disconnected else error_class) or (
                 "HTTPStatusError" if status_code is not None and status_code >= 400 else None
             )
             response: dict[str, Any] | None = None
@@ -260,12 +261,15 @@ class RelayExchange:
                 "latency_seconds": latency,
                 "error_class": failed,
                 "status_code": status_code,
+                "client_disconnected": disconnected,
             }
             record = {
                 "ts": ended.astimezone(UTC).isoformat(),
                 "record_type": "llm_call",
                 "payload": payload,
             }
+            if hasattr(self._sink, "submit_record"):
+                return bool(self._sink.submit_record(record))
             return self._sink.submit(dumps(record).encode("utf-8"))
         except Exception:
             return False

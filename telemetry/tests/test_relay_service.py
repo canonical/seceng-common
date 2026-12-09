@@ -75,6 +75,59 @@ def test_configuration_needs_private_paths_and_explicit_bounds(tmp_path):
         parse_config(env)
 
 
+def test_a_root_worker_may_control_a_relay_running_as_its_own_user(tmp_path, monkeypatch):
+    env = _environment(tmp_path)
+    monkeypatch.setattr(os, "geteuid", lambda: 4242)
+    monkeypatch.setattr(
+        "seceng_common.relay.service.private_directory", lambda info, owner=None: True
+    )
+    assert parse_config(dict(env, SECENG_RELAY_ALLOWED_UID="0")).allowed_uid == 0
+    with pytest.raises(ServiceConfigError):
+        parse_config(dict(env, SECENG_RELAY_ALLOWED_UID="1000"))
+
+
+def test_every_lease_leaves_a_control_connection_free(tmp_path):
+    env = _environment(tmp_path)
+    for registrations, connections in (("4", "4"), ("4", "3")):
+        broken = dict(
+            env,
+            SECENG_RELAY_MAX_REGISTRATIONS=registrations,
+            SECENG_RELAY_MAX_CONNECTIONS=connections,
+        )
+        with pytest.raises(ServiceConfigError):
+            parse_config(broken)
+
+
+def test_host_budget_and_spool_cap_are_optional_bounded_settings(tmp_path):
+    env = _environment(tmp_path)
+    config = parse_config(env)
+    assert config.max_host_connections == 256
+    assert config.max_host_request_bytes == 256 * 1024 * 1024
+    assert config.limits.max_spool_bytes == 256 * 1024 * 1024
+    tuned = parse_config(
+        dict(
+            env,
+            SECENG_RELAY_MAX_HOST_CONNECTIONS="32",
+            SECENG_RELAY_MAX_HOST_REQUEST_BYTES="67108864",
+            SECENG_RELAY_MAX_SPOOL_BYTES="1048576",
+        )
+    )
+    assert tuned.max_host_connections == 32
+    assert tuned.max_host_request_bytes == 64 * 1024 * 1024
+    assert tuned.limits.max_spool_bytes == 1024 * 1024
+    for name in (
+        "SECENG_RELAY_MAX_HOST_CONNECTIONS",
+        "SECENG_RELAY_MAX_HOST_REQUEST_BYTES",
+        "SECENG_RELAY_MAX_SPOOL_BYTES",
+    ):
+        for invalid in ("0", "-1", "1e3", ""):
+            with pytest.raises(ServiceConfigError):
+                parse_config(dict(env, **{name: invalid}))
+    # Below one request at the relay's cap, the largest call could never be served.
+    with pytest.raises(ServiceConfigError):
+        parse_config(dict(env, SECENG_RELAY_MAX_HOST_REQUEST_BYTES=str(16 * 1024 * 1024 - 1)))
+
+
 def test_process_serves_control_sweeps_stale_spools_and_stops_on_sigterm(tmp_path, short_control):
     env = _environment(tmp_path, short_control)
     env["SECENG_RELAY_HEALTH_FILE_ENABLED"] = "1"
@@ -85,6 +138,10 @@ def test_process_serves_control_sweeps_stale_spools_and_stops_on_sigterm(tmp_pat
     stale.chmod(0o600)
     old = time.time() - SEVEN_DAYS_SECONDS - 60
     os.utime(stale, (old, old))
+    # Merged long ago: an empty step directory past retention goes too.
+    empty_step = tmp_path / "steps" / str(uuid.uuid4())
+    empty_step.mkdir(mode=0o700)
+    os.utime(empty_step, (old, old))
     path = Path(short_control) / "control.sock"
     process = subprocess.Popen(
         [sys.executable, "-m", "seceng_common.relay.service"],
@@ -109,9 +166,10 @@ def test_process_serves_control_sweeps_stale_spools_and_stops_on_sigterm(tmp_pat
         )
         result = client.deregister(registration)
         assert result.drained and result.spool_usable
-        while stale.exists() and time.monotonic() < deadline:
+        while (stale.exists() or empty_step.exists()) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not stale.exists()
+        assert not stale.exists() and not empty_step.exists()
+        assert old_step.exists()
         health = path.with_name("relay-health.json")
         while not health.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -130,8 +188,11 @@ def test_process_serves_control_sweeps_stale_spools_and_stops_on_sigterm(tmp_pat
         events = [json.loads(line) for line in stdout.splitlines()]
         assert [event["message"] for event in events] == [
             "relay service started",
+            "relay spools swept",
+            "relay step directories swept",
             "relay service stopped",
         ]
+        assert events[1]["count"] == events[2]["count"] == 1
         assert not path.exists()
     finally:
         if process.poll() is None:

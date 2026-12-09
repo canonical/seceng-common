@@ -1,17 +1,18 @@
-"""Bounded per-sandbox relay registrations for a future local control service.
+"""Bounded per-sandbox relay registrations behind the relay's control service.
 
-This registry does not authenticate callers or provide a control socket. The
-service using it must authenticate the worker, protect the spool root's
-ancestors and establish the worker's ownership of every registration.
+This registry does not authenticate callers: the control service
+(:mod:`seceng_common.relay.control`) authenticates the worker and ties each
+registration to the worker's connection. The service must also protect the
+spool root's ancestors.
 """
 
 from __future__ import annotations
 
 import contextlib
 import errno
+import logging
 import os
 import re
-import stat
 import threading
 import time
 import uuid
@@ -19,19 +20,29 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 
+from seceng_common.names import ATTRIBUTION as _ATTRIBUTION
 from seceng_common.relay.async_spool import AsyncRelaySpool
 from seceng_common.relay.capture import CaptureResult, RelayCapture
-from seceng_common.relay.http import SpanFactory, model_relay
+from seceng_common.relay.fs import private_directory
+from seceng_common.relay.http import HostBudget, SpanFactory, model_relay
+from seceng_common.relay.merge import LATE_SUFFIX
 from seceng_common.relay.metrics import RelayMetrics
 from seceng_common.relay.spool import RelaySpool
 from seceng_common.scrubber import Scrubber
+from seceng_common.trace_context import valid_span_id, valid_traceparent
 
-_SANDBOX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
-_ATTRIBUTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,99}\Z")
-_TRACEPARENT = re.compile(r"00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}\Z")
+logger = logging.getLogger(__name__)
+
+#: A sandbox's name; one ending in ``LATE_SUFFIX`` would name another's late spool.
+_SANDBOX = re.compile(rf"(?!.*{re.escape(LATE_SUFFIX)}\Z)[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}\Z")
+#: How long a deregistered sandbox's recording may take to drain before its
+#: registration slot is reported as stuck. It stays held: the resources it
+#: names are still in use.
+_RETIRE_SECONDS = 300.0
 
 
 class RegistrationError(Exception):
@@ -49,6 +60,8 @@ class CaptureLimits:
     max_response_bytes: int
     max_event_bytes: int
     max_record_bytes: int
+    #: One sandbox's spool, after prefix deduplication.
+    max_spool_bytes: int = 256 * 1024 * 1024
 
     def __post_init__(self) -> None:
         if any(type(value) is not int or value <= 0 for value in vars(self).values()):
@@ -73,8 +86,24 @@ class _UnavailableSpool(AsyncRelaySpool):
             self._count += 1
         return False
 
-    def close(self, timeout: float) -> bool:
+    def submit_record(self, record: dict[str, Any], size: int | None = None) -> bool:
+        return self.submit(b"")
+
+    def close(self, timeout: float | None) -> bool:
         return False
+
+    def cut_by(self, deadline: float) -> None:
+        pass
+
+    def cut(self, timeout: float) -> bool:
+        return False
+
+    @property
+    def was_cut(self) -> bool:
+        return False
+
+    def wait_written(self, timeout: float) -> bool:
+        return True
 
     @property
     def finished(self) -> bool:
@@ -96,8 +125,13 @@ class RelayRegistry:
 
     The owner must choose a unique sandbox name for each execution; an existing
     spool is never reused. The registry retains failed or unclaimed spools for
-    recovery. Callers must not merge a spool unless deregistration reports both
-    drained and usable. The control plane and spool retention are separate work.
+    recovery. A spool deregistration reports drained and usable is whole. One
+    reported usable but not drained was cut, with calls still running or records
+    not yet written by the drain deadline: it holds every record written before
+    the cut, as its durable prefix, and the records after it go to
+    ``<sandbox>.late.jsonl`` beside it, kept for recovery. Otherwise the spool
+    must not be merged. ``budget``, if given, bounds the connections and request
+    bodies of every listener together.
     """
 
     def __init__(
@@ -111,6 +145,7 @@ class RelayRegistry:
         transport: httpx.BaseTransport | None = None,
         span_builder: Callable[[str, str], SpanFactory] | None = None,
         key_name: str | None = None,
+        budget: HostBudget | None = None,
     ) -> None:
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("missing relay credential")
@@ -127,6 +162,7 @@ class RelayRegistry:
         self._drain_timeout = drain_timeout
         self._transport = transport
         self._span_builder = span_builder
+        self._budget = budget
         self._lock = threading.RLock()
         self._closed = False
         self._registrations: dict[tuple[str, str], _Registration] = {}
@@ -134,10 +170,7 @@ class RelayRegistry:
 
     @staticmethod
     def _private_dir(fd: int) -> bool:
-        info = os.fstat(fd)
-        return (
-            stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
-        )
+        return private_directory(os.fstat(fd))
 
     def _step_dir(self, step_uid: str) -> Path:
         root_fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -186,24 +219,13 @@ class RelayRegistry:
                 )
                 or type(attempt) is not int
                 or attempt < 0
-                or (
-                    parent_span_id is not None
-                    and (
-                        not isinstance(parent_span_id, str)
-                        or re.fullmatch(r"[0-9a-f]{16}", parent_span_id) is None
-                        or parent_span_id == "0000000000000000"
-                    )
-                )
+                or (parent_span_id is not None and not valid_span_id(parent_span_id))
             ):
                 raise ValueError
         except (ValueError, TypeError):
             raise RegistrationError("invalid relay registration identity") from None
         identity = (step_uid, sandbox)
-        parent = (
-            traceparent
-            if isinstance(traceparent, str) and _TRACEPARENT.fullmatch(traceparent)
-            else None
-        )
+        parent = valid_traceparent(traceparent)
         with self._lock:
             if self._closed:
                 raise RegistrationError("relay registry is closed")
@@ -248,6 +270,7 @@ class RelayRegistry:
                         observer_drain_timeout=self._drain_timeout,
                         span_factory=span_factory,
                         metrics=self.metrics,
+                        budget=self._budget,
                     )
                     socket = listener.__enter__()
                 except BaseException:
@@ -259,43 +282,62 @@ class RelayRegistry:
             return socket
 
     def _spool_sink(self, path: Path) -> AsyncRelaySpool:
-        spool = RelaySpool(
-            path,
-            Scrubber([self._api_key]),
-            max_record_bytes=self._limits.max_record_bytes,
-            max_total_bytes=256 * 1024 * 1024,
-        )
+        def open_spool(path: Path) -> RelaySpool:
+            return RelaySpool(
+                path,
+                Scrubber([self._api_key]),
+                max_record_bytes=self._limits.max_record_bytes,
+                max_total_bytes=self._limits.max_spool_bytes,
+                prefix_histories=True,
+            )
+
+        spool = open_spool(path)
         try:
             return AsyncRelaySpool(
                 spool,
-                queue_size=self._limits.queue_size,
                 max_record_bytes=self._limits.max_record_bytes,
+                late_spool=lambda: open_spool(path.with_name(path.stem + LATE_SUFFIX + ".jsonl")),
             )
         except Exception:
             spool.close()
             return _UnavailableSpool()
 
     def deregister(self, *, step_uid: str, sandbox: str) -> CaptureResult:
-        """Stop a listener and drain its spool; retain the file for the worker."""
+        """Stop a listener and drain its spool; retain the file for the worker.
+
+        The drain runs outside the registry lock, so one slow sandbox never
+        delays another's registration; its slot stays taken until it drains.
+        """
+        identity = (step_uid, sandbox)
         with self._lock:
-            entry = self._registrations.pop((step_uid, sandbox), None)
+            entry = self._registrations.pop(identity, None)
             if entry is None:
                 raise RegistrationError("relay registration is not active")
+            self._retiring.add(identity)
+        finished = False
+        try:
             try:
                 entry.listener.__exit__(None, None, None)
             finally:
                 result = entry.capture.close(self._drain_timeout)
-            if not result.drained or not entry.capture.spool_finished:
-                identity = (step_uid, sandbox)
-                self._retiring.add(identity)
+            finished = result.drained and entry.capture.spool_finished
+        finally:
+            if finished:
+                with self._lock:
+                    self._retiring.discard(identity)
+            else:
                 threading.Thread(target=self._drain, args=(identity, entry), daemon=True).start()
-            return result
+        return result
 
     def _drain(self, identity: tuple[str, str], entry: _Registration) -> None:
-        while not entry.capture.close(1).drained:
+        deadline = time.monotonic() + _RETIRE_SECONDS
+        while time.monotonic() < deadline:
+            if entry.capture.close(1).drained and entry.capture.spool_finished:
+                with self._lock:
+                    self._retiring.discard(identity)
+                return
             time.sleep(0.1)
-        with self._lock:
-            self._retiring.discard(identity)
+        logger.error("relay registration never drained; its slot stays taken")
 
     def close(self) -> tuple[CaptureResult, ...]:
         """Deregister current listeners, leaving every spool for recovery."""

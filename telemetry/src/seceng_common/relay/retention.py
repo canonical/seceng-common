@@ -2,30 +2,34 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import math
 import os
-import re
 import stat
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from seceng_common.relay.fs import private_directory
+from seceng_common.relay.merge import SPOOL_FILE as _FILE
+
 SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60
-_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.jsonl\Z")
 
 
 @dataclass(frozen=True)
 class SweepResult:
+    """Spools removed, failures, spools still unclaimed and empty step directories removed."""
+
     removed: int = 0
     errors: int = 0
     unclaimed: int = 0
+    removed_directories: int = 0
 
 
 def _safe_directory(fd: int) -> bool:
-    info = os.fstat(fd)
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+    return private_directory(os.fstat(fd))
 
 
 def sweep_unclaimed(
@@ -35,10 +39,11 @@ def sweep_unclaimed(
 
     Writers hold an exclusive advisory lock while open; a merging reader must
     hold a shared lock for the whole read. The root and each step directory
-    must be owned by this user and not writable by other users. Directory
-    entries or file names outside the UUID/JSONL spool layout are left alone.
-    Returns counts for relay metrics; a failure never interrupts model calls.
-    This function is not scheduled until the relay service wires it in.
+    must be private to this user. Directory entries or file names outside the
+    UUID/JSONL spool layout are left alone. A step directory left empty (its
+    spools merged or swept) is removed once it, too, is past retention. The
+    relay service runs this on its sweep interval and reports the counts; a
+    failure never interrupts model calls.
     """
     timestamp = time.time() if now is None else now
     if (
@@ -48,7 +53,7 @@ def sweep_unclaimed(
     ):
         return SweepResult(errors=1)
     cutoff = timestamp - SEVEN_DAYS_SECONDS
-    removed = errors = 0
+    removed = errors = removed_directories = 0
     candidates: set[tuple[int, int]] = set()
     try:
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -115,6 +120,14 @@ def sweep_unclaimed(
                         errors += 1
                     finally:
                         os.close(fd)
+                if remove_expired and _empty_and_expired(step_fd, cutoff):
+                    try:
+                        os.rmdir(step_name, dir_fd=root_fd)
+                        removed_directories += 1
+                    except OSError as exc:
+                        # A registration that just created a spool keeps it.
+                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                            errors += 1
             finally:
                 os.close(step_fd)
     except OSError:
@@ -131,4 +144,14 @@ def sweep_unclaimed(
                         candidates.discard((os.makedev(int(major, 16), int(minor, 16)), int(inode)))
         except (OSError, ValueError):
             errors += 1
-    return SweepResult(removed=removed, errors=errors, unclaimed=len(candidates))
+    return SweepResult(
+        removed=removed,
+        errors=errors,
+        unclaimed=len(candidates),
+        removed_directories=removed_directories,
+    )
+
+
+def _empty_and_expired(step_fd: int, cutoff: float) -> bool:
+    """A directory gains a new mtime with every spool created or removed in it."""
+    return not os.listdir(step_fd) and os.fstat(step_fd).st_mtime <= cutoff

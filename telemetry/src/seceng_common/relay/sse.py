@@ -1,40 +1,17 @@
-"""Bounded, observational SSE parsing for the local relay experiment."""
+"""Bounded, observational SSE parsing for the recording relay's streams."""
 
 from __future__ import annotations
 
-import json
-from decimal import Decimal, InvalidOperation
 from typing import Any
 
-
-def _number(value: str) -> Decimal:
-    try:
-        result = Decimal(value)
-    except InvalidOperation:
-        raise ValueError("invalid number") from None
-    if not result.is_finite():
-        raise ValueError("invalid number")
-    return result
-
-
-def _constant(_value: str) -> None:
-    raise ValueError("invalid number")
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("duplicate key")
-        result[key] = value
-    return result
+from seceng_common.json_codec import loads
 
 
 class SSEObserver:
     """Observe response bytes without controlling or altering their forwarding.
 
-    JSON data events are returned in order, preserving decimal precision. This
-    is not yet a response assembler or a complete relay implementation.
+    JSON data events are returned in order, preserving decimal precision. The
+    chat and responses assemblers build each call's response from them.
     """
 
     def __init__(self, *, max_event_bytes: int, max_total_bytes: int) -> None:
@@ -83,12 +60,7 @@ class SSEObserver:
                             if data == "[DONE]":
                                 self.done = True
                                 break
-                            event = json.loads(
-                                data,
-                                parse_float=_number,
-                                parse_constant=_constant,
-                                object_pairs_hook=_unique_object,
-                            )
+                            event = loads(data)
                             if not isinstance(event, dict):
                                 raise ValueError("event must be an object")
                             events.append(event)

@@ -1,5 +1,6 @@
-"""Tests for the local transcript prefix prototype."""
+"""Transcript histories are stored once, as deltas from an earlier call."""
 
+import contextlib
 import unittest
 
 from seceng_common.scrubber import REDACTED, Scrubber
@@ -94,3 +95,54 @@ class PrefixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _turn(session, index):
+    return {"role": "user", "content": f"{session} {index}"}
+
+
+def test_interleaved_sessions_extend_their_own_history_among_recent_calls():
+    encoder, decoder = PrefixEncoder(None, candidates=4), PrefixDecoder()
+    histories = {"a": [], "b": []}
+    seq = 0
+    for index in range(5):
+        for session in ("a", "b"):
+            histories[session].append(_turn(session, index))
+            record = encoder.encode("box", seq, list(histories[session]), lambda _: None)
+            if index:
+                assert record["prefix_seq"] == seq - 2 and len(record["messages"]) == 1
+            assert decoder.decode(record) == histories[session]
+            seq += 1
+
+
+def test_one_candidate_keeps_the_single_previous_history_behaviour():
+    encoder = PrefixEncoder(None)
+    a0 = encoder.encode("box", 0, [_turn("a", 0)], lambda _: None)
+    b0 = encoder.encode("box", 1, [_turn("b", 0)], lambda _: None)
+    a1 = encoder.encode("box", 2, [_turn("a", 0), _turn("a", 1)], lambda _: None)
+    assert a0["prefix_seq"] is None and b0["prefix_seq"] is None
+    # Only "b" is remembered, so "a" cannot extend its own history.
+    assert a1["prefix_seq"] is None and len(a1["messages"]) == 2
+
+
+def test_a_call_that_fails_to_persist_never_becomes_a_prefix():
+    encoder, decoder = PrefixEncoder(None, candidates=2), PrefixDecoder()
+    first = encoder.encode("box", 0, [_turn("a", 0)], lambda _: None)
+
+    def refuse(_record):
+        raise ValueError("spool refused the record")
+
+    with contextlib.suppress(ValueError):
+        encoder.encode("box", 1, [_turn("a", 0), _turn("a", 1)], refuse)
+    third = encoder.encode("box", 2, [_turn("a", 0), _turn("a", 1), _turn("a", 2)], lambda _: None)
+    assert third["prefix_seq"] == 0 and third["prefix_len"] == 1
+    decoder.decode(first)
+    assert decoder.decode(third) == [_turn("a", 0), _turn("a", 1), _turn("a", 2)]
+
+
+def test_the_encoder_keeps_digests_not_histories():
+    encoder = PrefixEncoder(None, candidates=8)
+    big = [{"role": "user", "content": "x" * 100_000}]
+    encoder.encode("box", 0, big, lambda _: None)
+    remembered = encoder._previous["box"]
+    assert all(len(repr(entry)) < 200 for entry in remembered)

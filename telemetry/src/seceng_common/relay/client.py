@@ -1,4 +1,4 @@
-"""Bounded local client for the experimental relay control protocol."""
+"""Bounded local client for the relay control protocol."""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from seceng_common.json_codec import loads
 from seceng_common.relay.capture import CaptureResult
-from seceng_common.relay.sse import _constant, _unique_object
 
 _LIMIT = 8192
 _CAPABILITY = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+# ``RelayRegistration.socket`` names the listener path, shadowing the module there.
+_Connection = socket.socket
 
 
 class RelayClientError(Exception):
@@ -23,11 +25,17 @@ class RelayClientError(Exception):
 
 @dataclass(frozen=True)
 class RelayRegistration:
-    """A socket and private capability for exactly one sandbox."""
+    """A socket and private capability for exactly one sandbox.
+
+    ``lease`` is the register connection, held open for the registration's
+    life: if this process dies, the kernel closes it and the relay reclaims
+    the registration. :meth:`RelayClient.deregister` closes it.
+    """
 
     socket: Path
     capability: str = field(repr=False)
     extended_counts: bool = False
+    lease: _Connection | None = field(default=None, repr=False, compare=False)
 
 
 class RelayClient:
@@ -44,28 +52,39 @@ class RelayClient:
         self._timeout = timeout
 
     def _request(self, value: dict[str, Any]) -> dict[str, Any]:
+        return self._send(value, hold=False)[0]
+
+    def _send(
+        self, value: dict[str, Any], *, hold: bool
+    ) -> tuple[dict[str, Any], socket.socket | None]:
+        """Send one request; with ``hold``, return its still open connection too."""
+        connection: socket.socket | None = None
         try:
             wire = json.dumps(value, separators=(",", ":"), allow_nan=False).encode() + b"\n"
             if len(wire) > _LIMIT:
                 raise ValueError
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(self._timeout)
-                connection.connect(str(self._path))
-                connection.sendall(wire)
-                data = bytearray()
-                while b"\n" not in data and len(data) <= _LIMIT:
-                    chunk = connection.recv(min(1024, _LIMIT + 1 - len(data)))
-                    if not chunk:
-                        raise ValueError
-                    data.extend(chunk)
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(self._timeout)
+            connection.connect(str(self._path))
+            connection.sendall(wire)
+            data = bytearray()
+            while b"\n" not in data and len(data) <= _LIMIT:
+                chunk = connection.recv(min(1024, _LIMIT + 1 - len(data)))
+                if not chunk:
+                    raise ValueError
+                data.extend(chunk)
             if len(data) > _LIMIT or not data.endswith(b"\n") or data.count(b"\n") != 1:
                 raise ValueError
-            result = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_constant)
+            result = loads(bytes(data))
             if not isinstance(result, dict) or result.get("ok") is not True:
                 raise ValueError
-            return result
+            held, connection = (connection, None) if hold else (None, connection)
+            return result, held
         except (OSError, ValueError, TypeError, RecursionError, OverflowError):
             raise RelayClientError("relay control request failed") from None
+        finally:
+            if connection is not None:
+                connection.close()
 
     def check_ready(self) -> None:
         """Require the capture capabilities needed for loss accounting."""
@@ -84,7 +103,11 @@ class RelayClient:
         traceparent: str | None = None,
         parent_span_id: str | None = None,
     ) -> RelayRegistration:
-        """Register a unique sandbox; a lost reply requires operator recovery."""
+        """Register a unique sandbox and hold its lease until :meth:`deregister`.
+
+        A lost reply is never retried: the relay reclaims that registration
+        when this call closes the connection.
+        """
         try:
             self.check_ready()
             extended_counts = True
@@ -104,29 +127,38 @@ class RelayClient:
         }
         if parent_span_id is not None:
             request["parent_span_id"] = parent_span_id
-        response = self._request(request)
+        response, lease = self._send(request, hold=True)
+        assert lease is not None
         path, capability = response.get("socket"), response.get("capability")
         try:
             path_bytes = len(path.encode()) if isinstance(path, str) else 0
         except UnicodeEncodeError:
-            raise RelayClientError("invalid relay control response") from None
+            path_bytes = -1
         if (
             set(response) != {"ok", "socket", "capability"}
             or not isinstance(path, str)
             or not Path(path).is_absolute()
-            or path_bytes > 86
+            or not 0 <= path_bytes <= 86
             or not isinstance(capability, str)
             or not _CAPABILITY.fullmatch(capability)
         ):
+            # Closing the lease makes the relay reclaim what it registered.
+            lease.close()
             raise RelayClientError("invalid relay control response")
-        return RelayRegistration(Path(path), capability, extended_counts)
+        return RelayRegistration(Path(path), capability, extended_counts, lease)
 
     def deregister(self, registration: RelayRegistration) -> CaptureResult:
         """Close one listener and return whether its retained spool can be merged."""
         request: dict[str, Any] = {"op": "deregister", "capability": registration.capability}
         if registration.extended_counts:
             request["include_sink_rejections"] = True
-        response = self._request(request)
+        try:
+            response = self._request(request)
+        finally:
+            # After the reply, or after a failure: either way the lease is over,
+            # and a registration still active is reclaimed by the relay.
+            if registration.lease is not None:
+                registration.lease.close()
         names = {"observed", "dropped", "spool_dropped", "drained", "spool_usable"}
         if registration.extended_counts:
             names.add("sink_rejections")

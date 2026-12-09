@@ -196,3 +196,154 @@ def test_symlinks_unsafe_permissions_and_size_are_rejected(tmp_path):
         read_spools(root, step_uid, ["good.jsonl"], max_total_bytes=8192, max_record_bytes=4096),
     ):
         pass
+
+
+def _call(conversation, messages, ts="2026-01-01T00:00:00Z"):
+    return {
+        "ts": ts,
+        "record_type": "llm_call",
+        "payload": {"model": "m", "conversation": conversation, "messages": messages},
+    }
+
+
+def _turns(count, prefix="turn", size=1000):
+    return [
+        {"role": "user", "content": f"{prefix} {index} " + "x" * size} for index in range(count)
+    ]
+
+
+def test_a_session_spool_grows_linearly_and_merges_full_histories(tmp_path):
+    root, step_uid, step = _layout(tmp_path)
+    spool = RelaySpool(
+        step / "box.jsonl",
+        Scrubber(["private-token"]),
+        max_record_bytes=1 << 20,
+        prefix_histories=True,
+    )
+    history = _turns(40)
+    for length in range(1, 41):
+        assert spool.append(_call("review", history[:length]))
+    assert spool.close()
+    # Forty calls of a growing history, but each line holds only its new turn.
+    assert (step / "box.jsonl").stat().st_size < 40 * 1500
+    with read_spools(
+        root, step_uid, ["box.jsonl"], max_total_bytes=1 << 20, max_record_bytes=1 << 20
+    ) as records:
+        assert [record.payload["messages"] for record in records] == [
+            history[:length] for length in range(1, 41)
+        ]
+        assert all(record.payload["conversation"] == "review" for record in records)
+        assert not any("prefix_seq" in record.payload for record in records)
+
+
+def test_interleaved_sessions_sharing_a_conversation_name_each_deduplicate(tmp_path):
+    root, step_uid, step = _layout(tmp_path)
+    spool = RelaySpool(
+        step / "box.jsonl", Scrubber([]), max_record_bytes=1 << 20, prefix_histories=True
+    )
+    first, second = _turns(20, "first"), _turns(20, "second")
+    for length in range(1, 21):
+        assert spool.append(_call("review", first[:length]))
+        assert spool.append(_call("review", second[:length]))
+    assert spool.close()
+    assert (step / "box.jsonl").stat().st_size < 40 * 1500
+    with read_spools(
+        root, step_uid, ["box.jsonl"], max_total_bytes=1 << 20, max_record_bytes=1 << 20
+    ) as records:
+        messages = [record.payload["messages"] for record in records]
+    assert messages[0::2] == [first[:n] for n in range(1, 21)]
+    assert messages[1::2] == [second[:n] for n in range(1, 21)]
+
+
+def test_a_dropped_call_never_becomes_a_later_calls_prefix(tmp_path):
+    root, step_uid, step = _layout(tmp_path)
+    spool = RelaySpool(
+        step / "box.jsonl", Scrubber([]), max_record_bytes=4096, prefix_histories=True
+    )
+    small = _turns(2, size=10)
+    oversized = [*small, {"role": "user", "content": "y" * 8000}]
+    assert spool.append(_call("review", small))
+    # Too large for the spool: dropped, so the next call cannot extend it.
+    assert not spool.append(_call("review", oversized))
+    assert spool.append(_call("review", [*small, {"role": "user", "content": "short"}]))
+    assert spool.close()
+    with read_spools(
+        root, step_uid, ["box.jsonl"], max_total_bytes=1 << 20, max_record_bytes=4096
+    ) as records:
+        assert [record.payload["messages"] for record in records] == [
+            small,
+            [*small, {"role": "user", "content": "short"}],
+        ]
+
+
+def test_a_delta_whose_prefix_is_missing_makes_the_spool_unreadable(tmp_path):
+    root, step_uid, step = _layout(tmp_path)
+    spool = RelaySpool(
+        step / "box.jsonl", Scrubber([]), max_record_bytes=1 << 20, prefix_histories=True
+    )
+    history = _turns(3, size=10)
+    for length in range(1, 4):
+        assert spool.append(_call("review", history[:length]))
+    assert spool.close()
+    path = step / "box.jsonl"
+    lines = path.read_bytes().splitlines(keepends=True)
+    assert json.loads(lines[1])["payload"]["prefix_seq"] == 0
+    path.write_bytes(b"".join(lines[1:]))
+    with (
+        pytest.raises(SpoolReadError),
+        read_spools(
+            root, step_uid, ["box.jsonl"], max_total_bytes=1 << 20, max_record_bytes=1 << 20
+        ),
+    ):
+        pass
+
+
+def test_root_reads_spools_its_relay_service_user_owns(tmp_path, monkeypatch):
+    """A root worker claims spools written by the relay running as its own user."""
+    root, step_uid, step = _layout(tmp_path)
+    _write(step, "box.jsonl", [_record("2026-01-01T00:00:00Z", "first")])
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    with read_spools(
+        root, step_uid, ["box.jsonl"], max_total_bytes=8192, max_record_bytes=4096
+    ) as records:
+        assert records[0].payload["model"] == "first"
+
+
+def test_a_spool_owned_by_someone_other_than_its_root_owner_is_refused(tmp_path, monkeypatch):
+    root, step_uid, step = _layout(tmp_path)
+    _write(step, "box.jsonl", [_record("2026-01-01T00:00:00Z", "first")])
+    real = os.fstat
+    owner = os.geteuid()
+    root_info = os.stat(root)
+
+    def fstat(fd):
+        info = real(fd)
+        if os.path.samestat(info, root_info):
+            # The root belongs to another user than the spools under it.
+            return os.stat_result((*info[:4], owner + 1, *info[5:]))
+        return info
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "fstat", fstat)
+    with (
+        pytest.raises(SpoolReadError),
+        read_spools(root, step_uid, ["box.jsonl"], max_total_bytes=8192, max_record_bytes=4096),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("mode", [0o740, 0o750, 0o704])
+def test_a_spool_directory_others_can_read_is_refused_everywhere(tmp_path, mode):
+    """Spools hold transcript content: one rule for writer, reader and sweeper."""
+    root, step_uid, step = _layout(tmp_path)
+    _write(step, "box.jsonl", [_record("2026-01-01T00:00:00Z", "first")])
+    step.chmod(mode)
+    with (
+        pytest.raises(SpoolReadError),
+        read_spools(root, step_uid, ["box.jsonl"], max_total_bytes=8192, max_record_bytes=4096),
+    ):
+        pass
+    assert not RelaySpool(step / "next.jsonl", Scrubber([]), max_record_bytes=4096).append(
+        _record("2026-01-01T00:00:00Z", "second")
+    )
+    assert sweep_unclaimed(root).errors == 1

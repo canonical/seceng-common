@@ -1,4 +1,4 @@
-"""Focused tests for the local recording-relay spool experiment."""
+"""The relay spool appends scrubbed, durable records without failing a model call."""
 
 import json
 import os

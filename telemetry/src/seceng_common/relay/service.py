@@ -1,8 +1,9 @@
 """Standalone relay process with explicit local paths and resource limits.
 
 The charm is responsible for provisioning private directories and the
-credential environment file. This process does not install itself, integrate
-with LXD, claim spools, or upload transcripts.
+credential environment file, and may run this process as its own service user
+for a root worker. This process does not install itself, integrate with LXD,
+claim spools, or upload transcripts.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import math
 import os
 import signal
 import socket
-import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -26,7 +26,8 @@ from seceng_common.heartbeat import HeartbeatReporter
 from seceng_common.operational_logging import install_operational_logging
 from seceng_common.relay.client import RelayClient, RelayClientError
 from seceng_common.relay.control import ControlServer
-from seceng_common.relay.http import SpanFactory
+from seceng_common.relay.fs import private_directory
+from seceng_common.relay.http import _MAX_REQUEST_BODY_BYTES, HostBudget, SpanFactory
 from seceng_common.relay.registry import CaptureLimits, RelayRegistry
 from seceng_common.relay.retention import sweep_unclaimed
 from seceng_common.scrubber import Scrubber
@@ -57,6 +58,9 @@ class ServiceConfig:
     key_name: str = ""
     trace_endpoint: str | None = None
     health_file: bool = False
+    #: Connections and request-body bytes shared by every sandbox's listener.
+    max_host_connections: int = 256
+    max_host_request_bytes: int = 256 * 1024 * 1024
 
 
 def _integer(env: Mapping[str, str], name: str, *, minimum: int, maximum: int) -> int:
@@ -69,16 +73,19 @@ def _integer(env: Mapping[str, str], name: str, *, minimum: int, maximum: int) -
     return result
 
 
+def _optional_integer(
+    env: Mapping[str, str], name: str, default: int, *, minimum: int, maximum: int
+) -> int:
+    if name not in env:
+        return default
+    return _integer(env, name, minimum=minimum, maximum=maximum)
+
+
 def _private_directory(path: Path) -> None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077
-            ):
+            if not private_directory(os.fstat(fd)):
                 raise ServiceConfigError("unsafe relay directory")
         finally:
             os.close(fd)
@@ -102,9 +109,10 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
     ):
         raise ServiceConfigError("invalid relay configuration")
     uid = _integer(env, "SECENG_RELAY_ALLOWED_UID", minimum=0, maximum=2**31 - 1)
-    # ControlServer currently uses a 0700 directory and 0600 socket. A
-    # different UID cannot traverse or connect, even if SO_PEERCRED allows it.
-    if uid != os.geteuid():
+    # ControlServer uses a 0700 directory and 0600 socket: only this user, or
+    # root through its DAC override, can traverse and connect. Any other UID
+    # could not reach it, even if SO_PEERCRED allowed it.
+    if uid not in (os.geteuid(), 0):
         raise ServiceConfigError("control peer cannot access private socket")
     root, socket_path = Path(spool), Path(control)
     _private_directory(root)
@@ -121,7 +129,18 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
         max_response_bytes=limit("MAX_RESPONSE_BYTES"),
         max_event_bytes=limit("MAX_EVENT_BYTES"),
         max_record_bytes=limit("MAX_RECORD_BYTES"),
+        max_spool_bytes=_optional_integer(
+            env,
+            "SECENG_RELAY_MAX_SPOOL_BYTES",
+            CaptureLimits.max_spool_bytes,
+            minimum=1,
+            maximum=2**40,
+        ),
     )
+    max_registrations, max_connections = limit("MAX_REGISTRATIONS"), limit("MAX_CONNECTIONS")
+    # Every registration holds its control connection as its lease.
+    if max_connections <= max_registrations:
+        raise ServiceConfigError("invalid relay configuration")
     health_flag = env.get("SECENG_RELAY_HEALTH_FILE_ENABLED", "0")
     if health_flag not in {"0", "1"}:
         raise ServiceConfigError("invalid relay configuration")
@@ -129,8 +148,8 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
         spool_root=root,
         control_path=socket_path,
         allowed_uid=uid,
-        max_registrations=limit("MAX_REGISTRATIONS"),
-        max_connections=limit("MAX_CONNECTIONS"),
+        max_registrations=max_registrations,
+        max_connections=max_connections,
         drain_timeout=float(_integer(env, "SECENG_RELAY_DRAIN_SECONDS", minimum=0, maximum=300)),
         sweep_interval=float(_integer(env, "SECENG_RELAY_SWEEP_SECONDS", minimum=1, maximum=86400)),
         limits=limits,
@@ -138,6 +157,21 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
         key_name=key_name,
         trace_endpoint=env.get("SECENG_RELAY_OTLP_ENDPOINT") or None,
         health_file=health_flag == "1",
+        max_host_connections=_optional_integer(
+            env,
+            "SECENG_RELAY_MAX_HOST_CONNECTIONS",
+            ServiceConfig.max_host_connections,
+            minimum=1,
+            maximum=65536,
+        ),
+        # One request at the relay's cap must always fit, or its 503 never ends.
+        max_host_request_bytes=_optional_integer(
+            env,
+            "SECENG_RELAY_MAX_HOST_REQUEST_BYTES",
+            ServiceConfig.max_host_request_bytes,
+            minimum=_MAX_REQUEST_BODY_BYTES,
+            maximum=2**40,
+        ),
     )
 
 
@@ -190,6 +224,10 @@ def run_service(config: ServiceConfig, stop: threading.Event) -> None:
         limits=config.limits,
         drain_timeout=config.drain_timeout,
         span_builder=span_builder,
+        budget=HostBudget(
+            max_connections=config.max_host_connections,
+            max_body_bytes=config.max_host_request_bytes,
+        ),
     )
     control = ControlServer(
         config.control_path,
@@ -227,6 +265,13 @@ def run_service(config: ServiceConfig, stop: threading.Event) -> None:
             if due:
                 next_sweep = now + config.sweep_interval
             registry.metrics.set_unclaimed(result.unclaimed if not result.errors else None)
+            if result.removed:
+                # Recorded calls no worker claimed within retention are gone.
+                logger.warning("relay spools swept", extra={"count": result.removed})
+            if result.removed_directories:
+                logger.info(
+                    "relay step directories swept", extra={"count": result.removed_directories}
+                )
             if config.health_file:
                 _report_health(config.control_path, not result.errors)
             if result.errors:

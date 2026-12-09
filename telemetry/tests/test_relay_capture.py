@@ -7,6 +7,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 
 import httpx
 import pytest
@@ -26,7 +27,10 @@ def _session(tmp_path, *, max_active=4):
     step = root / step_uid
     step.mkdir(mode=0o700)
     spool = RelaySpool(step / "review.jsonl", Scrubber(["private-key"]), max_record_bytes=8192)
-    sink = AsyncRelaySpool(spool, queue_size=8, max_record_bytes=8192)
+    late = partial(
+        RelaySpool, step / "review.late.jsonl", Scrubber(["private-key"]), max_record_bytes=8192
+    )
+    sink = AsyncRelaySpool(spool, max_record_bytes=8192, late_spool=late)
     session = RelayCapture(
         sink,
         role="reviewer",
@@ -90,6 +94,7 @@ def test_real_relay_streams_and_drains_attributed_redacted_records(tmp_path):
         assert payload["generation_id"] == "gen-1"
         assert payload["cost_usd"] == Decimal("0.000000123456789")
         assert payload["key_name"] == "patching-dev" and payload["attempt"] == 2
+        assert payload["client_disconnected"] is False
         assert "private-key" not in repr(payload)
 
 
@@ -141,6 +146,9 @@ def test_disconnected_client_does_not_lose_late_billed_response(tmp_path, before
         assert len(records) == 1
         assert records[0].payload["generation_id"] == "late-generation"
         assert records[0].payload["cost_usd"] == Decimal("0.000000123456789")
+        # Billed and kept, but marked: the box never received it.
+        assert records[0].payload["client_disconnected"] is True
+        assert records[0].payload["error_class"] is None
 
 
 def test_disconnect_without_observer_stops_reading_upstream(monkeypatch):
@@ -192,16 +200,21 @@ def test_close_waits_for_inflight_and_counts_refused_calls(tmp_path):
     observer = session(*args, datetime.now(UTC), time.monotonic())
     assert observer is not None
     assert session(*args, datetime.now(UTC), time.monotonic()) is None
+    # Cut with the call in flight: the spool is closed, empty, for its owner to claim.
     initial = session.close(0)
-    assert not initial.drained and not initial.spool_usable
+    assert not initial.drained and initial.spool_usable
     assert observer.feed(b'{"id":"gen","choices":[]}')
     observer.finish(status_code=200)
     result = session.close(3)
     assert result.drained and result.spool_usable and result.observed == 2 and result.dropped == 1
     with read_spools(
-        root, step_uid, ["review.jsonl"], max_total_bytes=8192, max_record_bytes=8192
+        root,
+        step_uid,
+        ["review.jsonl", "review.late.jsonl"],
+        max_total_bytes=8192,
+        max_record_bytes=8192,
     ) as records:
-        assert len(records) == 1
+        assert [record.payload["generation_id"] for record in records] == ["gen"]
 
 
 def test_compressed_response_is_counted_as_dropped_without_interfering(tmp_path):
@@ -361,8 +374,9 @@ def test_disconnected_request_survives_listener_drain_timeout(tmp_path):
         threading.Event().wait(0.01)
         result = session.close(0.05)
     assert result.drained and result.spool_usable
+    # The late response is kept, beside the spool the cut closed.
     with read_spools(
-        root, step_uid, ["review.jsonl"], max_total_bytes=8192, max_record_bytes=8192
+        root, step_uid, ["review.late.jsonl"], max_total_bytes=8192, max_record_bytes=8192
     ) as records:
         assert records[0].payload["generation_id"] == "late-after-drain"
         assert records[0].payload["cost_usd"] == Decimal("0.125")

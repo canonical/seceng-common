@@ -39,7 +39,7 @@ def test_streamed_chat_is_recorded_with_exact_usage_and_scrubbed(tmp_path):
     step = root / step_uid
     step.mkdir(mode=0o700)
     spool = RelaySpool(step / "candidate.jsonl", Scrubber(["fake-secret"]), max_record_bytes=8192)
-    sink = AsyncRelaySpool(spool, queue_size=4, max_record_bytes=8192)
+    sink = AsyncRelaySpool(spool, max_record_bytes=8192)
     exchange = _exchange(
         sink,
         b'{"model":"m","messages":[{"role":"user","content":"fake-secret"}],'
@@ -221,3 +221,44 @@ def test_http_success_can_contain_a_failed_timed_provider_call(body, api, stream
     assert record["payload"]["latency_seconds"] == 0.125
     assert record["payload"]["error_class"] == status
     assert record["payload"]["response"] is None
+
+
+class _RecordSink:
+    def __init__(self):
+        self.records, self.serialised = [], []
+
+    def submit(self, data):
+        self.serialised.append(data)
+        return True
+
+    def submit_record(self, record, size=None):
+        self.records.append(record)
+        self.sizes = [*getattr(self, "sizes", []), size]
+        return True
+
+
+def test_a_record_sink_receives_the_built_record_without_a_bytes_round_trip():
+    sink = _RecordSink()
+    exchange = _exchange(sink, b'{"model":"m","messages":[{"role":"user","content":"hi"}]}')
+    exchange.feed(b'{"id":"gen","model":"m","choices":[],"usage":{"cost":0.5}}')
+    assert exchange.finish(status_code=200)
+    assert sink.serialised == []
+    (record,) = sink.records
+    assert record["payload"]["cost_usd"] == Decimal("0.5")
+
+
+def test_a_call_the_box_hung_up_on_keeps_its_billed_response_and_says_so():
+    from seceng_common.relay.http import CLIENT_DISCONNECTED
+
+    sink = _RecordSink()
+    exchange = _exchange(sink, b'{"model":"m","messages":[]}')
+    exchange.feed(b'{"id":"gen","model":"m","choices":[],"usage":{"cost":0.5}}')
+    assert exchange.finish(status_code=200, error_class=CLIENT_DISCONNECTED)
+    payload = sink.records[0]["payload"]
+    assert payload["client_disconnected"] is True and payload["error_class"] is None
+    assert payload["response"]["id"] == "gen" and payload["cost_usd"] == Decimal("0.5")
+    delivered = _RecordSink()
+    exchange = _exchange(delivered, b'{"model":"m","messages":[]}')
+    exchange.feed(b'{"id":"gen","model":"m","choices":[]}')
+    assert exchange.finish(status_code=200)
+    assert delivered.records[0]["payload"]["client_disconnected"] is False

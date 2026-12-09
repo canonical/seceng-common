@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import re
 import stat
@@ -15,9 +14,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from seceng_common.relay.sse import _constant, _number, _unique_object
+from seceng_common.json_codec import loads
+from seceng_common.relay.fs import private_directory, private_file
+from seceng_common.relay.spool import PREFIX_FIELDS
+from seceng_common.transcript.prefix import PrefixDecoder
 
-_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.jsonl\Z")
+#: What a cut sandbox's late spool adds to its name: ``<sandbox>.late.jsonl``.
+LATE_SUFFIX = ".late"
+#: A spool file name, a late spool's included, shared with retention.
+SPOOL_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?:\.late)?\.jsonl\Z")
+_FILE = SPOOL_FILE
 _RESERVED = frozenset({"schema_version", "seq", "ts", "record_type"})
 JOURNAL_RECORD_TYPES = frozenset(
     {"span_start", "span_end", "llm_call", "tool_result", "decision", "patch"}
@@ -94,11 +100,6 @@ class SpoolClaim:
         return sum(info.st_size for _, _, info in self._entries)
 
 
-def _private_directory(fd: int) -> bool:
-    info = os.fstat(fd)
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
-
-
 @contextmanager
 def claim_spools(
     root: Path,
@@ -108,13 +109,28 @@ def claim_spools(
     max_total_bytes: int,
     max_record_bytes: int,
     record_types: frozenset[str] = frozenset({"llm_call"}),
+    durable_prefix: bool = False,
 ) -> Iterator[SpoolClaim]:
     """Lock complete spools until the caller finishes upload and registration.
 
     The spool schema is `{"ts": RFC3339, "record_type": "llm_call",
-    "payload": {...}}`. The caller must keep this context open until its
-    merged transcript is durably uploaded and registered. Acknowledgment is
-    explicit, so an unsuccessful merge remains retryable.
+    "payload": {...}}`. A call's ``messages`` may be the delta from an earlier
+    call of the same spool (:data:`seceng_common.relay.spool.PREFIX_FIELDS`);
+    every history is rebuilt here, and a delta whose prefix is missing makes
+    the spool unreadable like any other malformed record.
+
+    The step directory and its spools must belong to the owner of ``root``,
+    which no other user may read or write: that is this process for its own
+    journal, or the relay's service user for a relay spool read by the worker.
+    The caller must keep this context open until its merged transcript is
+    durably uploaded and registered. Acknowledgment is explicit, so an
+    unsuccessful merge remains retryable.
+
+    With ``durable_prefix``, a spool whose writer stopped midway (it died, or
+    its spool failed) yields every complete record before a final partial
+    line instead of nothing: a writer appends whole lines in order, so only
+    the last one can be partial. A spool a writer still holds is refused
+    either way.
     """
     if (
         type(max_total_bytes) is not int
@@ -142,13 +158,16 @@ def claim_spools(
         try:
             root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, root_fd)
-            if not _private_directory(root_fd):
+            owner = os.fstat(root_fd).st_uid
+            if owner != os.geteuid() and os.geteuid() != 0:
+                raise ValueError
+            if not private_directory(os.fstat(root_fd), owner):
                 raise ValueError
             step_fd = os.open(
                 step_uid, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd
             )
             stack.callback(os.close, step_fd)
-            if not _private_directory(step_fd):
+            if not private_directory(os.fstat(step_fd), owner):
                 raise ValueError
 
             records: list[tuple[datetime, str, int, str, dict[str, Any]]] = []
@@ -159,12 +178,7 @@ def claim_spools(
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=step_fd)
                 stack.callback(os.close, fd)
                 info = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.geteuid()
-                    or info.st_mode & 0o077
-                    or info.st_nlink != 1
-                ):
+                if not private_file(info, owner):
                     raise ValueError
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 current = os.stat(name, dir_fd=step_fd, follow_symlinks=False)
@@ -173,20 +187,23 @@ def claim_spools(
                 total += info.st_size
                 if total > max_total_bytes:
                     raise ValueError
+                decoder = PrefixDecoder()
                 with os.fdopen(os.dup(fd), "rb") as stream:
                     line_no = 0
                     while line := stream.readline(max_record_bytes + 1):
                         read_total += len(line)
                         if read_total > max_total_bytes:
                             raise ValueError
+                        if (
+                            durable_prefix
+                            and not line.endswith(b"\n")
+                            and len(line) <= max_record_bytes
+                        ):
+                            # The writer stopped inside this, its last record.
+                            break
                         if len(line) > max_record_bytes or not line.endswith(b"\n"):
                             raise ValueError
-                        item = json.loads(
-                            line,
-                            parse_float=_number,
-                            parse_constant=_constant,
-                            object_pairs_hook=_unique_object,
-                        )
+                        item = loads(line)
                         if (
                             not isinstance(item, dict)
                             or set(item) != {"ts", "record_type", "payload"}
@@ -199,6 +216,7 @@ def claim_spools(
                         timestamp = datetime.fromisoformat(item["ts"])
                         if timestamp.utcoffset() is None:
                             raise ValueError
+                        _rebuild_history(decoder, item["payload"])
                         records.append(
                             (
                                 timestamp.astimezone(UTC),
@@ -227,6 +245,22 @@ def claim_spools(
             yield claim
         finally:
             claim._open = False
+
+
+def _rebuild_history(decoder: PrefixDecoder, payload: dict[str, Any]) -> None:
+    """Replace a delta history with the full one; raise if its prefix is missing."""
+    if not any(field in payload for field in PREFIX_FIELDS):
+        return
+    seq, prefix_seq, prefix_len = (payload.pop(field, None) for field in PREFIX_FIELDS)
+    payload["messages"] = decoder.decode(
+        {
+            "conversation": payload.get("conversation"),
+            "seq": seq,
+            "prefix_seq": prefix_seq,
+            "prefix_len": prefix_len,
+            "messages": payload.get("messages"),
+        }
+    )
 
 
 @contextmanager

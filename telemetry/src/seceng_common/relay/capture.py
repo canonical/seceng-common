@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import threading
 import time
 from datetime import datetime
@@ -11,21 +10,22 @@ from urllib.parse import urlsplit
 import httpx
 
 from seceng_common.genai import model_call_parent
+from seceng_common.names import ATTRIBUTION as _NAME
 from seceng_common.relay.async_exchange import AsyncRelayExchange
-from seceng_common.relay.async_spool import AsyncRelaySpool
+from seceng_common.relay.async_spool import CUT_SECONDS, AsyncRelaySpool
+from seceng_common.relay.http import MAX_PARSED_REQUEST_BYTES, MODEL_APIS
 from seceng_common.relay.result import CaptureResult as CaptureResult
-
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,99}\Z")
-_PATHS = {"/api/v1/chat/completions": "chat", "/api/v1/responses": "responses"}
+from seceng_common.trace_context import valid_span_id
 
 
 class RelayCapture:
     """Make nonblocking observers and wait for their scrubbed spool on close.
 
     One instance belongs to one sandbox registration. The caller supplies an
-    already private, scrubbed spool and explicit attribution. This helper is
-    not enabled by the production sandboxes until transcript registration and
-    activity-retry ownership are implemented.
+    already private, scrubbed spool and explicit attribution. The relay
+    creates an observer only for a model call it has named (``MODEL_APIS``); a
+    request body over ``MAX_PARSED_REQUEST_BYTES`` is counted as observed and
+    dropped, never parsed.
     """
 
     def __init__(
@@ -51,14 +51,7 @@ class RelayCapture:
             )
             or type(attempt) is not int
             or attempt < 0
-            or (
-                parent_span_id is not None
-                and (
-                    not isinstance(parent_span_id, str)
-                    or re.fullmatch(r"[0-9a-f]{16}", parent_span_id) is None
-                    or parent_span_id == "0000000000000000"
-                )
-            )
+            or (parent_span_id is not None and not valid_span_id(parent_span_id))
             or any(
                 type(value) is not int or value <= 0
                 for value in (
@@ -90,6 +83,8 @@ class RelayCapture:
         self._listener_stopped = False
         self._unsafe_handlers = False
         self._active = 0
+        # Observed calls whose upstream call has not ended: what a cut may cut short.
+        self._streaming = 0
         self._observed = 0
         self._dropped = 0
 
@@ -115,6 +110,12 @@ class RelayCapture:
                 self._dropped += 1
             self._condition.notify_all()
 
+    def _ended(self) -> None:
+        """An observed call's upstream call ended: its record is on its way."""
+        with self._condition:
+            self._streaming -= 1
+            self._condition.notify_all()
+
     def __call__(
         self,
         method: str,
@@ -126,17 +127,22 @@ class RelayCapture:
     ) -> _PendingCapture | None:
         """Create a call observer immediately; unrelated requests are ignored."""
         try:
-            api = _PATHS.get(urlsplit(target).path) if method == "POST" else None
+            api = MODEL_APIS.get(urlsplit(target).path) if method == "POST" else None
         except ValueError:
             return None
         if api is None:
             return None
         with self._condition:
             self._observed += 1
-            if self._closing or self._active >= self._max_active:
+            if (
+                self._closing
+                or self._active >= self._max_active
+                or len(body) > MAX_PARSED_REQUEST_BYTES
+            ):
                 self._dropped += 1
                 return None
             self._active += 1
+            self._streaming += 1
         pending = _PendingCapture(self, api, body, observed_at, started)
         if response is not None:
             pending.on_response(response)
@@ -187,22 +193,42 @@ class RelayCapture:
             return None
 
     def close(self, timeout: float) -> CaptureResult:
-        """After stopping the listener, drain pending exchanges and close the spool."""
+        """After stopping the listener, drain pending exchanges and close the spool.
+
+        Within ``timeout``, it waits for every call whose upstream call ended to
+        hand its record over, and for the spool writer to write them. A call still
+        running when the listener stopped, or a record not written in time, is
+        cut: the spool is closed behind the records written so far, and the result
+        is not drained. The cut waits only for the record the writer has in hand,
+        and the writer starts none it might not finish by the deadline, so the
+        spool is unlocked by then. ``spool_usable`` then says whether the cut
+        closed it whole, so its owner can claim those records as its durable
+        prefix; the records after them go to the late spool. Once cut, a later
+        close reports drained when every record is written and the late spool
+        closed.
+        """
         deadline = time.monotonic() + max(0.0, timeout)
+        cut_before = self._spool.was_cut
+        self._spool.cut_by(deadline)
+        # The waits leave the cut its sync and close, or what is left if less.
+        waits = deadline - min(CUT_SECONDS, max(0.0, timeout) / 2)
         with self._condition:
             self._closing = True
-            if self._listener_attached and (not self._listener_stopped or self._unsafe_handlers):
-                return CaptureResult(
-                    self._observed, self._dropped, self._spool.dropped, False, False
-                )
-            while self._active:
-                remaining = deadline - time.monotonic()
+            running = self._listener_attached and (
+                not self._listener_stopped or self._unsafe_handlers
+            )
+            while self._active > (self._streaming if running else 0):
+                remaining = waits - time.monotonic()
                 if remaining <= 0:
-                    return CaptureResult(
-                        self._observed, self._dropped, self._spool.dropped, False, False
-                    )
+                    break
                 self._condition.wait(remaining)
+            drained = not running and not self._active
             observed, dropped = self._observed, self._dropped
+        written = self._spool.wait_written(waits - time.monotonic())
+        # A cut while waiting means the spool holds less than every record.
+        if not (drained and written and (cut_before or not self._spool.was_cut)):
+            whole = self._spool.cut(deadline - time.monotonic())
+            return CaptureResult(observed, dropped, self._spool.dropped, False, whole)
         usable = self._spool.close(max(0.0, deadline - time.monotonic()))
         return CaptureResult(
             observed, dropped, self._spool.dropped, True, usable, self._spool.rejected
@@ -222,6 +248,7 @@ class _PendingCapture:
         self._started = started
         self._exchange: AsyncRelayExchange | None = None
         self._started_recording = False
+        self._finished = False
 
     def _start(self, response: httpx.Response | None) -> None:
         if not self._started_recording:
@@ -240,3 +267,6 @@ class _PendingCapture:
         self._start(None)
         if self._exchange is not None:
             self._exchange.finish(status_code=status_code, error_class=error_class)
+        if not self._finished:
+            self._finished = True
+            self._session._ended()

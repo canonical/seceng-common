@@ -9,6 +9,8 @@ import re
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,99}\Z")
 #: A Python exception class name, as logs, spans and Sentry report it.
 ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,99}\Z")
+#: A relay registration's role, conversation or key name.
+ATTRIBUTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,99}\Z")
 #: What a name that fails its grammar is reported as.
 OTHER = "Other"
 

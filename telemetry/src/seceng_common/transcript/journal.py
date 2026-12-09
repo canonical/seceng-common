@@ -44,6 +44,7 @@ class StepJournal:
         self._strings_cut = 0
         self._calls_submitted = 0
         self._calls_dropped = 0
+        self._accepted = 0
         self._current_span: ContextVar[str | None] = ContextVar("step_journal_span", default=None)
 
     def _cut(self, value: Any) -> Any:
@@ -99,13 +100,14 @@ class StepJournal:
             except Exception:
                 accepted = False
                 self._dropped += 1
+            self._accepted += int(accepted)
             if kind == "llm_call":
                 self._calls_submitted += int(accepted)
                 self._calls_dropped += int(not accepted)
             return accepted
 
-    def close(self, timeout: float) -> bool:
-        """Drain queued records; false means the file cannot be merged yet."""
+    def close(self, timeout: float | None) -> bool:
+        """Drain queued records, waiting without bound for ``None``; false: not mergeable whole."""
         with self._lock:
             self._closed = True
         return self._sink.close(timeout)
@@ -119,4 +121,8 @@ class StepJournal:
                 "llm_calls_submitted": self._calls_submitted,
                 "llm_calls_refused": self._calls_dropped,
                 "pending": self._sink.pending,
+                # Accepted by the sink, and refused here or by it: every other record
+                # reaches the file unless the writer or the spool fails.
+                "accepted": self._accepted,
+                "refused": self._dropped + self._sink.rejected,
             }

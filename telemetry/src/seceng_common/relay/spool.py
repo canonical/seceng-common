@@ -1,26 +1,47 @@
-"""Local experiment for the recording relay's private, durable spool."""
+"""The recording relay's private, durable spool of scrubbed records."""
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
 import os
-import stat
 import threading
 from pathlib import Path
 from typing import Any
 
 from seceng_common.json_codec import dumps
+from seceng_common.relay.fs import private_directory
 from seceng_common.scrubber import Scrubber
+from seceng_common.transcript.prefix import PrefixEncoder
+
+#: The payload fields of a call whose history is a delta from an earlier call of
+#: the same spool: its sequence, and the call it extends and that call's length.
+PREFIX_FIELDS = ("relay_seq", "prefix_seq", "prefix_len")
+#: The recent calls of a conversation a new call may extend: a sandbox's
+#: sessions share its conversation name, and each must extend its own history.
+PREFIX_CANDIDATES = 8
+
+
+class _WriteFailed(Exception):
+    """The file may now hold a partial record."""
 
 
 class RelaySpool:
-    """Append redacted JSONL and fsync each record without failing a model call.
+    """Append redacted JSONL, synced to disk, without failing a model call.
 
-    This experiment does not implement listener registration, HTTP forwarding,
-    cleanup or merging. A failed spool is unusable because a write may be partial.
-    The caller must also protect the parent directory's ancestors; the final
-    directory itself is checked and opened without following a symlink.
+    Each record is synced as it is appended unless the caller batches: then it
+    appends with ``sync=False`` and calls :meth:`sync` once for the batch. A
+    failed spool, whether its write or its sync failed, is unusable because a
+    record may be partial or lost. The caller must also protect the parent
+    directory's ancestors; the final directory itself is checked and opened
+    without following a symlink.
+
+    With ``prefix_histories``, a model call's ``messages`` are stored as the
+    delta from an earlier call of its conversation (:data:`PREFIX_FIELDS`), so
+    a session's spool grows linearly; :func:`seceng_common.relay.merge.claim_spools`
+    rebuilds every history. A call becomes a prefix only once it is written,
+    so a dropped record never leaves a later one unreadable; a sync failing
+    after it fails the whole spool, never one record.
     """
 
     def __init__(
@@ -30,6 +51,7 @@ class RelaySpool:
         *,
         max_record_bytes: int,
         max_total_bytes: int | None = None,
+        prefix_histories: bool = False,
     ) -> None:
         self._scrubber = scrubber
         self._max_record_bytes = max_record_bytes
@@ -40,6 +62,10 @@ class RelaySpool:
         self._closed = False
         self._failed = False
         self._dropped = 0
+        self._prefix = (
+            PrefixEncoder(None, candidates=PREFIX_CANDIDATES) if prefix_histories else None
+        )
+        self._seq = 0
         try:
             if (
                 type(max_record_bytes) is not int
@@ -55,12 +81,7 @@ class RelaySpool:
             # could redirect or replace the spool between registration and use.
             parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                info = os.fstat(parent_fd)
-                if (
-                    not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != os.geteuid()
-                    or info.st_mode & 0o022
-                ):
+                if not private_directory(os.fstat(parent_fd)):
                     raise ValueError("unsafe spool directory")
                 self._fd = os.open(
                     path.name,
@@ -81,8 +102,11 @@ class RelaySpool:
                 self._fd = None
             self._failed = True
 
-    def append(self, record: dict[str, Any]) -> bool:
-        """Return whether a record was durably recorded, never raise to caller."""
+    def append(self, record: dict[str, Any], *, sync: bool = True) -> bool:
+        """Return whether a record was written, and synced unless ``sync`` is false.
+
+        Never raises to the caller.
+        """
         with self._lock:
             if self._closed or self._failed or self._fd is None:
                 self._dropped += 1
@@ -91,29 +115,87 @@ class RelaySpool:
                 if not isinstance(record, dict):
                     raise ValueError("record must be an object")
                 cleaned = self._scrubber.value(record)
-                line = (dumps(cleaned) + "\n").encode()
-                if len(line) > self._max_record_bytes:
-                    raise ValueError("record exceeds limit")
+                payload = cleaned.get("payload")
                 if (
-                    self._max_total_bytes is not None
-                    and self._written_bytes + len(line) > self._max_total_bytes
+                    self._prefix is not None
+                    and cleaned.get("record_type") == "llm_call"
+                    and isinstance(payload, dict)
+                    and isinstance(payload.get("conversation"), str)
+                    and isinstance(payload.get("messages"), list)
                 ):
-                    raise ValueError("spool exceeds limit")
+                    self._append_call(self._prefix, cleaned, payload, sync=sync)
+                else:
+                    self._write(cleaned, sync=sync)
+            except _WriteFailed:
+                self._failed = True
+                self._dropped += 1
+                return False
             except Exception:
                 self._dropped += 1
                 return False
-            try:
-                remaining = memoryview(line)
-                while remaining:
-                    written = os.write(self._fd, remaining)
-                    if written <= 0:
-                        raise OSError("spool write made no progress")
-                    remaining = remaining[written:]
+            return True
+
+    def _append_call(
+        self, encoder: PrefixEncoder, record: dict[str, Any], payload: dict[str, Any], *, sync: bool
+    ) -> None:
+        if any(field in payload for field in PREFIX_FIELDS):
+            raise ValueError("call already carries prefix fields")
+        seq = self._seq
+        self._seq += 1
+
+        def persist(encoded: dict[str, Any]) -> None:
+            self._write(
+                {
+                    **record,
+                    "payload": {
+                        **payload,
+                        "messages": encoded["messages"],
+                        "relay_seq": seq,
+                        "prefix_seq": encoded["prefix_seq"],
+                        "prefix_len": encoded["prefix_len"],
+                    },
+                },
+                sync=sync,
+            )
+
+        encoder.encode(payload["conversation"], seq, payload["messages"], persist)
+
+    def _write(self, value: dict[str, Any], *, sync: bool) -> None:
+        """Write one bounded line, synced if asked.
+
+        Raises ``_WriteFailed`` once bytes may be partial.
+        """
+        assert self._fd is not None
+        line = (dumps(value) + "\n").encode()
+        if len(line) > self._max_record_bytes:
+            raise ValueError("record exceeds limit")
+        if (
+            self._max_total_bytes is not None
+            and self._written_bytes + len(line) > self._max_total_bytes
+        ):
+            raise ValueError("spool exceeds limit")
+        try:
+            remaining = memoryview(line)
+            while remaining:
+                written = os.write(self._fd, remaining)
+                if written <= 0:
+                    raise OSError("spool write made no progress")
+                remaining = remaining[written:]
+            if sync:
                 os.fsync(self._fd)
-                self._written_bytes += len(line)
-            except Exception:
+        except Exception as exc:
+            raise _WriteFailed from exc
+        self._written_bytes += len(line)
+
+    def sync(self) -> bool:
+        """Sync every record written so far; a failed sync leaves the spool unusable."""
+        with self._lock:
+            if self._closed or self._failed or self._fd is None:
+                return False
+            try:
+                os.fsync(self._fd)
+            except OSError:
                 self._failed = True
-                self._dropped += 1
                 return False
             return True
 

@@ -3,8 +3,8 @@
 The host owns the credential and a per-sandbox Unix listener. An LXD proxy
 device can expose that listener to a sandbox with no direct provider route.
 The listener strips the sandbox credential, forwards only to OpenRouter and
-supports an optional bounded recording observer. This transport alone does
-not provide the control service, spool registration or upload lifecycle.
+supports an optional bounded recording observer. The control service
+(:mod:`seceng_common.relay.control`) registers listeners and their spools.
 
 The temporary directory must be visible in the LXD daemon's mount namespace.
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import socket
 import socketserver
 import sys
@@ -48,10 +49,10 @@ _origin = httpx.URL(UPSTREAM_ORIGIN)
 # budget instead of surfacing it as an opaque connect failure inside LXD.
 _SOCKET_PATH_MAX_BYTES: Final[int] = 86
 
-# The upstream client's timeouts. The read timeout exceeds the box's own
-# `DEFAULT_TURN_STALL_SECONDS` (300 s) so the box's watchdog
-# stays the authority on stalled turns; here it only reclaims a handler
-# thread that would otherwise wait on a silent upstream forever.
+# The upstream client's timeouts. The 900 s read timeout exceeds the box's
+# own turn-stall bound so the box's watchdog stays the authority on stalled
+# turns; here it only reclaims a handler thread that would otherwise wait on
+# a silent upstream forever.
 _CONNECT_TIMEOUT_SECONDS: Final[float] = 30.0
 _READ_TIMEOUT_SECONDS: Final[float] = 900.0
 _WRITE_TIMEOUT_SECONDS: Final[float] = 60.0
@@ -65,17 +66,68 @@ _POOL_TIMEOUT_SECONDS: Final[float] = 30.0
 # 413 is deliberately outside the box's replay ladder, because a retry
 # cannot make the request fit.
 _MAX_REQUEST_BODY_BYTES: Final[int] = 16 * 1024 * 1024
+# A body is parsed (to ask for billed usage, and by the recorder) only up to
+# this size: parsing peaks at about 40 bytes of memory per body byte and holds
+# the GIL. A larger model call is forwarded unchanged and its recording dropped.
+MAX_PARSED_REQUEST_BYTES: Final[int] = 4 * 1024 * 1024
+#: The ``error_class`` an observer is finished with when the provider completed
+#: a call but the box hung up before receiving all of it.
+CLIENT_DISCONNECTED: Final[str] = "ClientDisconnected"
+#: The model API each recorded request target names.
+MODEL_APIS: Final[dict[str, str]] = {
+    "/api/v1/chat/completions": "chat",
+    "/api/v1/responses": "responses",
+}
+_CONTENT_LENGTH = re.compile(r"[0-9]{1,19}\Z")
 
 # The box socket's own timeout: a box that stops sending its request or
 # stops reading its response for this long loses the connection. Waiting
-# on the upstream never touches the box socket, so the 600 s upstream
-# read timeout above is unaffected.
+# on the upstream never touches the box socket, so the upstream read
+# timeout above is unaffected.
 _BOX_IO_TIMEOUT_SECONDS: Final[float] = 60.0
 
-# Concurrent box connections. A run holds at most six sessions,
-# each with one model request in flight, so 16 is headroom
-# without importing reviewer policy into the relay.
+# Concurrent connections on one listener: headroom for a box's sessions,
+# each with one model request in flight.
 _MAX_CONNECTIONS: Final[int] = 16
+
+
+class HostBudget:
+    """Connections and request-body bytes shared by every listener on the host.
+
+    One box at its per-listener cap must not exhaust the process that serves
+    every other box: a connection or a body over the host-wide budget is shed
+    with the same retryable 503.
+    """
+
+    def __init__(self, *, max_connections: int, max_body_bytes: int) -> None:
+        if min(max_connections, max_body_bytes) <= 0:
+            raise ValueError("invalid relay host budget")
+        self._lock = threading.Lock()
+        self._connections = max_connections
+        self._bytes = max_body_bytes
+
+    def acquire_connection(self) -> bool:
+        with self._lock:
+            if self._connections <= 0:
+                return False
+            self._connections -= 1
+            return True
+
+    def release_connection(self) -> None:
+        with self._lock:
+            self._connections += 1
+
+    def acquire_bytes(self, count: int) -> bool:
+        with self._lock:
+            if count > self._bytes:
+                return False
+            self._bytes -= count
+            return True
+
+    def release_bytes(self, count: int) -> None:
+        with self._lock:
+            self._bytes += count
+
 
 # The fixed answer to a connection over the cap. 503 is in the box's
 # replay ladder, so a shed connection is backpressure rather than a
@@ -131,8 +183,11 @@ def _safe_span(factory: SpanFactory | None) -> Iterator[None]:
             candidate = factory()
             candidate.__enter__()
             manager = candidate
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(
+                "model relay: request span unavailable",
+                extra={"error.class": type(exc).__name__},
+            )
     try:
         yield
     except BaseException as exc:
@@ -146,19 +201,35 @@ def _safe_span(factory: SpanFactory | None) -> Iterator[None]:
                 manager.__exit__(None, None, None)
 
 
-def _connection_tokens(value: str) -> frozenset[str]:
-    """The header names a `Connection` header lists for dropping.
+def _connection_tokens(values: list[str] | str | None) -> frozenset[str]:
+    """The header names every `Connection` header lists for dropping.
 
     `Connection: close, X-Foo` means both `close` and `X-Foo` are
-    hop-by-hop; honouring the list is what keeps a client from smuggling
-    a header through the relay by naming it there.
+    hop-by-hop; honouring the list -- of every Connection header, not only
+    the first -- is what keeps a client from smuggling a header through.
     """
+    if values is None:
+        return frozenset()
+    joined = values if isinstance(values, str) else ",".join(values)
+    return frozenset(token.strip().lower() for token in joined.split(",") if token.strip())
 
-    return frozenset(token.strip().lower() for token in value.split(",") if token.strip())
+
+def _canonical_path(target: str, url: httpx.URL) -> bool:
+    """Whether the target's path is exactly the path forwarded upstream.
+
+    A dot segment, a doubled slash or a percent-escape in the path would be
+    normalised (by the relay or the provider) to a path other than the one the
+    relay matched, so a billed call could escape recording; such a target is
+    refused instead.
+    """
+    path = target.split("?", 1)[0]
+    return "%" not in path and "//" not in path and url.path == path
 
 
 def _request_billed_usage(body: bytes) -> bytes:
-    """Best-effort OpenRouter usage request; retain an unusable body verbatim."""
+    """Best-effort OpenRouter usage request; retain an unusable or large body verbatim."""
+    if len(body) > MAX_PARSED_REQUEST_BYTES:
+        return body
     try:
         from seceng_common.json_codec import dumps
         from seceng_common.relay.exchange import _json_object
@@ -192,6 +263,7 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         observer_factory: ObserverFactory | None = None,
         span_factory: SpanFactory | None = None,
         metrics: RelayMetrics | None = None,
+        budget: HostBudget | None = None,
     ) -> None:
         super().__init__(socket_path, handler)
         self.relay_api_key = api_key
@@ -199,6 +271,7 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.observer_factory = observer_factory
         self.span_factory = span_factory
         self.metrics = metrics
+        self.budget = budget
         self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         self._handlers = threading.Condition()
         self._active_handlers = 0
@@ -217,7 +290,10 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         cannot hold it.
         """
 
-        if not self._slots.acquire(blocking=False):
+        host_slot = self.budget is None or self.budget.acquire_connection()
+        if not host_slot or not self._slots.acquire(blocking=False):
+            if host_slot and self.budget is not None:
+                self.budget.release_connection()
             if self.metrics is not None:
                 self.metrics.record("refused")
             logger.warning(
@@ -233,11 +309,16 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 self._active_handlers += 1
             super().process_request(request, client_address)
         except BaseException:
-            with self._handlers:
-                self._active_handlers -= 1
-                self._handlers.notify_all()
-            self._slots.release()
+            self._release_slot()
             raise
+
+    def _release_slot(self) -> None:
+        with self._handlers:
+            self._active_handlers -= 1
+            self._handlers.notify_all()
+        self._slots.release()
+        if self.budget is not None:
+            self.budget.release_connection()
 
     def process_request_thread(  # type: ignore[override]
         self, request: socket.socket, client_address: str
@@ -245,10 +326,7 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            with self._handlers:
-                self._active_handlers -= 1
-                self._handlers.notify_all()
-            self._slots.release()
+            self._release_slot()
 
     def wait_until_idle(self, timeout: float) -> bool:
         """Wait boundedly for accepted connections after the listener stops."""
@@ -346,9 +424,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
             )
             return
         # The stdlib handler does not decode chunked request bodies, and
-        # the box's clients send `Content-Length`; a chunked body would be
-        # misread as the raw stream, so it is refused rather than guessed.
-        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+        # the box's clients send `Content-Length`; any transfer coding would
+        # be misread as the raw stream, so it is refused rather than guessed.
+        codings = [v.strip().lower() for v in self.headers.get_all("Transfer-Encoding") or []]
+        if any(coding not in {"", "identity"} for coding in codings):
             self._refuse(
                 HTTPStatus.LENGTH_REQUIRED,
                 method,
@@ -356,16 +435,13 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 "chunked request bodies are not forwarded",
             )
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
+        # Only plain ASCII digits, and one value: int() would also accept "+1_0"
+        # or non-ASCII digits, and two different lengths make the framing ambiguous.
+        lengths = self.headers.get_all("Content-Length") or ["0"]
+        if len(set(lengths)) != 1 or not _CONTENT_LENGTH.fullmatch(lengths[0].strip()):
             self._refuse(HTTPStatus.BAD_REQUEST, method, target, "unparsable Content-Length")
             return
-        # A negative length parses but is not a length; reading it as an
-        # empty body would forward a request the box never framed.
-        if length < 0:
-            self._refuse(HTTPStatus.BAD_REQUEST, method, target, "negative Content-Length")
-            return
+        length = int(lengths[0].strip())
         # Refused before the read, so a huge Content-Length costs one
         # warning instead of the worker's memory.
         if length > _MAX_REQUEST_BODY_BYTES:
@@ -376,11 +452,39 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 "request body over the relay's cap",
             )
             return
+        budget = self.server.budget
+        if budget is not None and not budget.acquire_bytes(length):
+            if self.server.metrics is not None:
+                self.server.metrics.record("refused")
+            logger.warning("model relay: over the host request budget; answering 503")
+            # Read the body away in small pieces first: closing with it unread
+            # would reset the connection, and the box would never see the 503.
+            with suppress(OSError):
+                remaining = length
+                while remaining > 0 and (piece := self.rfile.read(min(remaining, 65536))):
+                    remaining -= len(piece)
+                self.wfile.write(_SHED_RESPONSE)
+            self.close_connection = True
+            return
+        try:
+            self._forward_body(method, target, length)
+        finally:
+            if budget is not None:
+                budget.release_bytes(length)
+
+    def _forward_body(self, method: str, target: str, length: int) -> None:
         body = self.rfile.read(length) if length > 0 else b""
+        # A box that hangs up mid-body must not have a truncated request forwarded.
+        if len(body) != length:
+            self._refuse(HTTPStatus.BAD_REQUEST, method, target, "truncated request body")
+            return
         try:
             url = _origin.join(target)
         except httpx.InvalidURL:
             self._refuse(HTTPStatus.BAD_REQUEST, method, target, "unparsable request target")
+            return
+        if not _canonical_path(target, url):
+            self._refuse(HTTPStatus.BAD_REQUEST, method, target, "non-canonical request target")
             return
         # The join's result is the host pin's security invariant. No input
         # the current stdlib parser produces reaches this refusal (a
@@ -395,11 +499,11 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 "the relay forwards only to its pinned origin",
             )
             return
-        drop = _PINNED_REQUEST_HEADERS | _connection_tokens(self.headers.get("Connection", ""))
+        drop = _PINNED_REQUEST_HEADERS | _connection_tokens(self.headers.get_all("Connection"))
+        # Decided once, here, on the canonical path; the recorder is only
+        # created for a call this names.
         observe_model_call = (
-            self.server.observer_factory is not None
-            and method == "POST"
-            and url.path in {"/api/v1/chat/completions", "/api/v1/responses"}
+            self.server.observer_factory is not None and method == "POST" and url.path in MODEL_APIS
         )
         if observe_model_call:
             # Observe raw response bytes; a provider that ignores this
@@ -415,7 +519,11 @@ class _RelayHandler(BaseHTTPRequestHandler):
         request = self.server.relay_client.build_request(method, url, headers=headers, content=body)
         observed_at = datetime.now(UTC)
         started = time.monotonic()
-        observer = self._observer(method, target, body, None, observed_at, started)
+        observer = (
+            self._observer(method, url.path, body, None, observed_at, started)
+            if observe_model_call
+            else None
+        )
         try:
             upstream = self.server.relay_client.send(request, stream=True)
         except httpx.TimeoutException as exc:
@@ -435,7 +543,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 logger.warning("model relay: recording observer failed")
         failure: str | None = None
         try:
-            self._stream(upstream, observer)
+            if not self._stream(upstream, observer):
+                # The provider finished and billed the call, but the box never got all of it.
+                failure = CLIENT_DISCONNECTED
+                logger.warning("model relay: box hung up before the response ended")
         except httpx.HTTPError as exc:
             failure = type(exc).__name__
             # The stream already crossed the wire as far as the box is
@@ -456,7 +567,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             if self.server.metrics is not None:
                 outcome: Outcome = (
                     "transport_error"
-                    if failure
+                    if failure and failure != CLIENT_DISCONNECTED
                     else ("success" if upstream.is_success else "upstream_error")
                 )
                 self.server.metrics.record(outcome)
@@ -492,8 +603,10 @@ class _RelayHandler(BaseHTTPRequestHandler):
             except Exception:
                 logger.warning("model relay: recording observer failed")
 
-    def _stream(self, upstream: httpx.Response, observer: ExchangeObserver | None = None) -> None:
+    def _stream(self, upstream: httpx.Response, observer: ExchangeObserver | None = None) -> bool:
         """Write the upstream response through, re-framed and end-to-end except hop-by-hop.
+
+        Returns whether the box received the whole response.
 
         The body is re-chunked rather than forwarded byte-identically:
         `Content-Length` never survives the pass (the relay owns the
@@ -513,7 +626,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             drop = (
                 _HOP_BY_HOP
                 | {"content-length"}
-                | _connection_tokens(upstream.headers.get("Connection", ""))
+                | _connection_tokens(upstream.headers.get_list("Connection"))
             )
             # `multi_items()` preserves repeated end-to-end headers.
             for name, value in upstream.headers.multi_items():
@@ -529,7 +642,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
             connected = False
             self.close_connection = True
         if bodyless:
-            return
+            return connected
         for piece in upstream.iter_raw():
             # A zero-length piece would frame the terminator mid-stream, so
             # only real bytes become chunks.
@@ -562,6 +675,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 if observer is None:
                     raise
                 self.close_connection = True
+                connected = False
+        return connected
 
     def _refuse(self, status: HTTPStatus, method: str, target: str, detail: str) -> None:
         """Answer a box request with a mapped refusal, and log one WARNING for it.
@@ -601,8 +716,12 @@ def model_relay(
     observer_drain_timeout: float = 0.0,
     span_factory: SpanFactory | None = None,
     metrics: RelayMetrics | None = None,
+    budget: HostBudget | None = None,
 ) -> Iterator[Path]:
     """Serve the model relay on a private unix socket; yield the socket path.
+
+    ``budget``, shared by every listener of one host process, bounds their
+    connections and request bodies together.
 
     The relay owns the socket location: a fresh 0700 directory it creates
     with `tempfile.mkdtemp` under the process temp dir (`$TMPDIR`, else
@@ -672,6 +791,7 @@ def model_relay(
             observer_factory=observer_factory,
             span_factory=span_factory,
             metrics=metrics,
+            budget=budget,
         )
     except OSError as exc:
         client.close()

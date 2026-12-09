@@ -1,7 +1,9 @@
 """Per-sandbox relay registrations do not mix calls or reuse spools."""
 
 import os
+import time
 import uuid
+from contextlib import suppress
 from decimal import Decimal
 
 import httpx
@@ -84,6 +86,103 @@ def test_listeners_record_independent_sandboxes_and_refuse_spool_reuse(tmp_path)
             assert "host-secret" not in repr(records[0].payload)
         with pytest.raises(RegistrationError, match="spool already exists"):
             _register(registry, step_uid, sandbox)
+    assert registry.close() == ()
+
+
+def _cut_upstream(streaming, generating):
+    """Answer at once, except a stream that runs until ``generating`` is set."""
+
+    def upstream(request):
+        if b'"stream":true' not in request.read():
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                content=iter([b'{"id":"gen-1","model":"m","choices":[],"usage":{"cost":0.1}}']),
+            )
+
+        def events():
+            yield b'data: {"id":"gen-9","choices":[{"index":0,"delta":{"content":"a"}}]}\n\n'
+            streaming.set()
+            generating.wait(30)
+            yield b'data: {"id":"gen-9","choices":[],"usage":{"cost":0.2}}\n\ndata: [DONE]\n\n'
+
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=events())
+
+    return upstream
+
+
+def test_a_cut_sandbox_closes_its_spool_for_the_worker_and_writes_the_late_call_beside_it(
+    tmp_path,
+):
+    import threading
+
+    from seceng_common.relay.merge import SpoolReadError, claim_spools
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    streaming, generating = threading.Event(), threading.Event()
+    registry = _registry(root, _cut_upstream(streaming, generating))
+    step_uid = str(uuid.uuid4())
+    path = _register(registry, step_uid, "box")
+    with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as client:
+        for _ in range(3):
+            assert client.post(
+                "http://localhost/api/v1/chat/completions", content=b'{"model":"m","messages":[]}'
+            ).is_success
+
+    def late_call():
+        with (
+            suppress(httpx.HTTPError),
+            httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), timeout=30) as client,
+        ):
+            client.post(
+                "http://localhost/api/v1/chat/completions",
+                content=b'{"model":"m","stream":true,"messages":[]}',
+            )
+
+    caller = threading.Thread(target=late_call)
+    caller.start()
+    try:
+        assert streaming.wait(5)
+        result = registry.deregister(step_uid=step_uid, sandbox="box")
+        # Cut with a call still running, the spool is closed behind the three finished.
+        assert not result.drained and result.spool_usable and result.observed == 4
+        with claim_spools(
+            root,
+            step_uid,
+            ["box.jsonl"],
+            max_total_bytes=1 << 20,
+            max_record_bytes=8192,
+            durable_prefix=True,
+        ) as claim:
+            assert [record.payload["generation_id"] for record in claim.records] == ["gen-1"] * 3
+            claim.acknowledge()
+    finally:
+        generating.set()
+        caller.join(10)
+    # The late call is recorded beside it, once it ends, and kept for recovery.
+    deadline, payloads = time.monotonic() + 10, []
+    while not payloads:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+        with (
+            suppress(SpoolReadError),
+            read_spools(
+                root, step_uid, ["box.late.jsonl"], max_total_bytes=1 << 20, max_record_bytes=8192
+            ) as records,
+        ):
+            payloads = [record.payload for record in records]
+    assert [(p["generation_id"], p["cost_usd"]) for p in payloads] == [("gen-9", Decimal("0.2"))]
+    assert not (root / step_uid / "box.jsonl").exists()
+    assert registry.close() == ()
+
+
+def test_a_sandbox_name_may_not_be_another_sandboxs_late_spool(tmp_path):
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    registry = _registry(root)
+    with pytest.raises(RegistrationError):
+        _register(registry, str(uuid.uuid4()), "box.late")
     assert registry.close() == ()
 
 
@@ -193,4 +292,137 @@ def test_async_spool_start_failure_releases_spool_lock(tmp_path, monkeypatch):
         root, step_uid, ["candidate.jsonl"], max_total_bytes=8192, max_record_bytes=8192
     ) as records:
         assert records == ()
+    assert registry.close() == ()
+
+
+def test_a_slow_drain_never_blocks_another_registration(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from seceng_common.relay.capture import RelayCapture
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    registry = _registry(root)
+    step_uid = str(uuid.uuid4())
+    _register(registry, step_uid, "slow")
+    entered, release = threading.Event(), threading.Event()
+    original = RelayCapture.close
+
+    def slow_close(self, timeout):
+        entered.set()
+        release.wait(5)
+        return original(self, timeout)
+
+    monkeypatch.setattr(RelayCapture, "close", slow_close)
+    worker = threading.Thread(
+        target=registry.deregister, kwargs={"step_uid": step_uid, "sandbox": "slow"}
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        started = time.monotonic()
+        # The draining registration still holds its slot, so one more fits.
+        _register(registry, step_uid, "fast")
+        assert time.monotonic() - started < 1
+        with pytest.raises(RegistrationError, match="limit"):
+            _register(registry, step_uid, "third")
+    finally:
+        release.set()
+        worker.join(5)
+    monkeypatch.setattr(RelayCapture, "close", original)
+    registry.deregister(step_uid=step_uid, sandbox="fast")
+    assert registry.close() == ()
+
+
+def test_a_drain_that_never_finishes_is_bounded_and_reported(tmp_path, monkeypatch, caplog):
+    import time
+
+    from seceng_common.relay import registry as registry_module
+    from seceng_common.relay.capture import CaptureResult, RelayCapture
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    registry = _registry(root, max_registrations=1)
+    step_uid = str(uuid.uuid4())
+    _register(registry, step_uid, "stuck")
+    stuck = CaptureResult(observed=0, dropped=0, spool_dropped=0, drained=False, spool_usable=False)
+    calls = []
+
+    def never(self, timeout):
+        calls.append(timeout)
+        return stuck
+
+    monkeypatch.setattr(RelayCapture, "close", never)
+    monkeypatch.setattr(registry_module, "_RETIRE_SECONDS", 0.3)
+    with caplog.at_level("ERROR", logger="seceng_common.relay.registry"):
+        assert not registry.deregister(step_uid=step_uid, sandbox="stuck").drained
+        deadline = time.monotonic() + 5
+        while (
+            "relay registration never drained; its slot stays taken" not in caplog.messages
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+    assert "relay registration never drained; its slot stays taken" in caplog.messages
+    settled = len(calls)
+    time.sleep(0.3)
+    assert len(calls) == settled
+    # Its resources are still in use, so the slot is not handed out again.
+    with pytest.raises(RegistrationError, match="limit"):
+        _register(registry, step_uid, "next")
+
+
+def test_spools_are_prefix_encoded_and_bounded_by_configuration(tmp_path):
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+
+    def upstream(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            content=iter([b'{"id":"gen","choices":[],"usage":{"cost":0.01}}']),
+        )
+
+    registry = RelayRegistry(
+        root,
+        api_key="host-secret",
+        max_registrations=2,
+        limits=CaptureLimits(
+            max_active=4,
+            queue_size=8,
+            max_chunk_bytes=8192,
+            max_request_bytes=65536,
+            max_response_bytes=8192,
+            max_event_bytes=8192,
+            max_record_bytes=8192,
+            max_spool_bytes=16384,
+        ),
+        drain_timeout=3,
+        transport=httpx.MockTransport(upstream),
+    )
+    step_uid = str(uuid.uuid4())
+    socket = _register(registry, step_uid, "box")
+    history = []
+    with httpx.Client(transport=httpx.HTTPTransport(uds=str(socket))) as client:
+        for index in range(12):
+            history.append({"role": "user", "content": f"turn {index} " + "x" * 1000})
+            assert (
+                client.post(
+                    "http://localhost/api/v1/chat/completions",
+                    json={"model": "m", "messages": history},
+                ).status_code
+                == 200
+            )
+    result = registry.deregister(step_uid=step_uid, sandbox="box")
+    assert result.drained and result.spool_usable
+    # Full histories pass the 16 KiB spool cap within five calls, and the
+    # record cap by the eighth; deltas of about 2 KiB fit eight calls.
+    lines = (root / step_uid / "box.jsonl").read_text().splitlines()
+    assert 7 <= len(lines) < 12 and result.spool_dropped == 12 - len(lines)
+    with read_spools(
+        root, step_uid, ["box.jsonl"], max_total_bytes=16384, max_record_bytes=8192
+    ) as records:
+        assert [len(record.payload["messages"]) for record in records] == list(
+            range(1, len(lines) + 1)
+        )
     assert registry.close() == ()

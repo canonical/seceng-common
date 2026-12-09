@@ -1,7 +1,11 @@
 """Local, capability-protected control protocol for relay registrations.
 
-This is a service building block. It is not installed or started by a charm,
-implements no retention policy, and does not yet propagate tracing metadata.
+The relay service (:mod:`seceng_common.relay.service`) serves it on a private
+Unix socket. Each connection carries one JSON request line and its reply. A
+``register`` connection then stays open as the registration's lease: when the
+worker closes it, or dies and the kernel closes it, a registration that was not
+deregistered is reclaimed, so its listener, threads and spool lock are freed
+and the spool is kept for recovery.
 """
 
 from __future__ import annotations
@@ -10,19 +14,25 @@ import contextlib
 import errno
 import fcntl
 import json
+import logging
 import os
 import secrets
 import socket
 import socketserver
 import stat
 import struct
+import sys
 import threading
 from pathlib import Path
 from typing import Any, cast
 
+from seceng_common.json_codec import loads
+from seceng_common.names import error_class_name
 from seceng_common.relay.errors import RelayError
+from seceng_common.relay.fs import private_directory, private_file
 from seceng_common.relay.registry import RegistrationError, RelayRegistry
-from seceng_common.relay.sse import _constant, _unique_object
+
+logger = logging.getLogger(__name__)
 
 _MAX_MESSAGE_BYTES = 8192
 _SOCKET_TIMEOUT = 5.0
@@ -45,6 +55,7 @@ class _Server(socketserver.ThreadingUnixStreamServer):
         self.slots = threading.BoundedSemaphore(max_connections)
         self.ownership: dict[str, tuple[str, str]] = {}
         self.ownership_lock = threading.RLock()
+        self.leases: set[socket.socket] = set()
         super().__init__(str(path), _Handler)
 
     def process_request(self, request: _Request, client_address: Any) -> None:
@@ -65,7 +76,11 @@ class _Server(socketserver.ThreadingUnixStreamServer):
 
     def handle_error(self, request: _Request, client_address: Any) -> None:
         # Never print control payloads or exception details into operational logs.
-        return
+        error = sys.exc_info()[1]
+        logger.warning(
+            "relay control: request handler failed",
+            extra={"error.class": error_class_name(error)} if error is not None else {},
+        )
 
 
 class _Handler(socketserver.BaseRequestHandler):
@@ -75,6 +90,7 @@ class _Handler(socketserver.BaseRequestHandler):
         peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         _pid, uid, _gid = struct.unpack("3i", peer)
         if uid != server.allowed_uid:
+            logger.warning("relay control: peer refused")
             return
         connection.settimeout(_SOCKET_TIMEOUT)
         data = bytearray()
@@ -82,29 +98,57 @@ class _Handler(socketserver.BaseRequestHandler):
             while b"\n" not in data and len(data) <= _MAX_MESSAGE_BYTES:
                 chunk = connection.recv(min(1024, _MAX_MESSAGE_BYTES + 1 - len(data)))
                 if not chunk:
+                    logger.warning("relay control: request refused")
                     return
                 data.extend(chunk)
             if len(data) > _MAX_MESSAGE_BYTES or not data.endswith(b"\n") or data.count(b"\n") != 1:
+                logger.warning("relay control: request refused")
                 return
-            request = json.loads(data, object_pairs_hook=_unique_object, parse_constant=_constant)
+            request = loads(bytes(data))
             if not isinstance(request, dict):
+                logger.warning("relay control: request refused")
                 return
-            response, rollback = self._dispatch(server, request)
+            response, lease = self._dispatch(server, request)
             try:
                 connection.sendall(json.dumps(response, separators=(",", ":")).encode() + b"\n")
             except OSError:
-                if rollback is not None:
-                    self._rollback(server, rollback)
-        except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+                if lease is not None:
+                    self._release(server, lease)
+                raise
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+            logger.warning(
+                "relay control: request refused", extra={"error.class": error_class_name(exc)}
+            )
             return
+        if lease is not None:
+            self._hold(server, connection, lease)
 
     @staticmethod
-    def _rollback(server: _Server, token: str) -> None:
+    def _hold(server: _Server, connection: socket.socket, token: str) -> None:
+        """Wait for the worker to close its register connection, then end the lease."""
+        with server.ownership_lock:
+            server.leases.add(connection)
+        try:
+            connection.settimeout(None)
+            # The worker sends nothing more: end of file, or any byte, ends the lease.
+            with contextlib.suppress(OSError):
+                connection.recv(1)
+        finally:
+            with server.ownership_lock:
+                server.leases.discard(connection)
+        if _Handler._release(server, token):
+            logger.warning("relay registration reclaimed: its worker connection closed")
+
+    @staticmethod
+    def _release(server: _Server, token: str) -> bool:
+        """Deregister a registration its worker abandoned; false if it was deregistered."""
         with server.ownership_lock:
             identity = server.ownership.pop(token, None)
-            if identity is not None:
-                with contextlib.suppress(RegistrationError):
-                    server.registry.deregister(step_uid=identity[0], sandbox=identity[1])
+        if identity is None:
+            return False
+        with contextlib.suppress(RegistrationError):
+            server.registry.deregister(step_uid=identity[0], sandbox=identity[1])
+        return True
 
     def _dispatch(
         self, server: _Server, request: dict[str, Any]
@@ -134,21 +178,24 @@ class _Handler(socketserver.BaseRequestHandler):
             "key_name",
             "attempt",
         }:
+            try:
+                path = server.registry.register(
+                    step_uid=request["step_uid"],
+                    sandbox=request["sandbox"],
+                    role=request["role"],
+                    conversation=request["conversation"],
+                    key_name=request["key_name"],
+                    attempt=request["attempt"],
+                    traceparent=request.get("traceparent"),
+                    parent_span_id=request.get("parent_span_id"),
+                )
+            except (RegistrationError, RelayError, OSError) as exc:
+                logger.warning(
+                    "relay registration refused", extra={"error.class": error_class_name(exc)}
+                )
+                return {"ok": False, "error": "registration refused"}, None
+            token = secrets.token_urlsafe(32)
             with server.ownership_lock:
-                try:
-                    path = server.registry.register(
-                        step_uid=request["step_uid"],
-                        sandbox=request["sandbox"],
-                        role=request["role"],
-                        conversation=request["conversation"],
-                        key_name=request["key_name"],
-                        attempt=request["attempt"],
-                        traceparent=request.get("traceparent"),
-                        parent_span_id=request.get("parent_span_id"),
-                    )
-                except (RegistrationError, RelayError, OSError):
-                    return {"ok": False, "error": "registration refused"}, None
-                token = secrets.token_urlsafe(32)
                 server.ownership[token] = (request["step_uid"], request["sandbox"])
             return {"ok": True, "socket": str(path), "capability": token}, token
         if request.get("op") == "deregister" and set(request) in (
@@ -163,12 +210,15 @@ class _Handler(socketserver.BaseRequestHandler):
                 return {"ok": False, "error": "registration refused"}, None
             with server.ownership_lock:
                 identity = server.ownership.pop(token, None)
-                if identity is None:
-                    return {"ok": False, "error": "registration refused"}, None
-                try:
-                    result = server.registry.deregister(step_uid=identity[0], sandbox=identity[1])
-                except (RegistrationError, OSError):
-                    return {"ok": False, "error": "deregistration failed"}, None
+            if identity is None:
+                return {"ok": False, "error": "registration refused"}, None
+            try:
+                result = server.registry.deregister(step_uid=identity[0], sandbox=identity[1])
+            except (RegistrationError, OSError) as exc:
+                logger.warning(
+                    "relay deregistration failed", extra={"error.class": error_class_name(exc)}
+                )
+                return {"ok": False, "error": "deregistration failed"}, None
             response: dict[str, Any] = {
                 "ok": True,
                 "observed": result.observed,
@@ -207,12 +257,7 @@ class ControlServer:
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077
-                or info.st_nlink != 1
-            ):
+            if not private_file(info):
                 raise ControlError("unsafe control lock")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             current = lock.lstat()
@@ -248,12 +293,7 @@ class ControlServer:
         try:
             fd = os.open(self._path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                info = os.fstat(fd)
-                if (
-                    info.st_uid != os.geteuid()
-                    or not stat.S_ISDIR(info.st_mode)
-                    or info.st_mode & 0o077
-                ):
+                if not private_directory(os.fstat(fd)):
                     raise ControlError("unsafe control directory")
             finally:
                 os.close(fd)
@@ -295,7 +335,14 @@ class ControlServer:
             server.server_close()
             if self._thread is not None:
                 self._thread.join()
+            # Shutdown is not abandonment: end the leases without reclaiming.
+            with server.ownership_lock:
+                server.ownership.clear()
+                leases = tuple(server.leases)
             self._registry.close()
+            for lease in leases:
+                with contextlib.suppress(OSError):
+                    lease.shutdown(socket.SHUT_RDWR)
             try:
                 info = self._path.lstat()
                 if stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == self._socket_id:

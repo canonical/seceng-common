@@ -2,8 +2,10 @@
 
 import contextlib
 import json
+import logging
 import os
 import socket
+import time
 import uuid
 
 import httpx
@@ -33,7 +35,8 @@ def _service(tmp_path, *, allowed_uid=None):
         path,
         registry,
         allowed_uid=os.geteuid() if allowed_uid is None else allowed_uid,
-        max_connections=4,
+        # Above the registration limit: each registration holds one as its lease.
+        max_connections=8,
     )
     return server, path
 
@@ -55,24 +58,61 @@ def _request(path, value):
         return json.loads(answer)
 
 
+def _register(path, step_uid, sandbox="candidate", conversation="candidate"):
+    """Register over a raw connection and keep it open: the registration's lease."""
+    lease = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    lease.settimeout(3)
+    lease.connect(str(path))
+    lease.sendall(
+        json.dumps(
+            {
+                "op": "register",
+                "step_uid": step_uid,
+                "sandbox": sandbox,
+                "role": "reviewer",
+                "conversation": conversation,
+                "key_name": "dev",
+                "attempt": 1,
+            }
+        ).encode()
+        + b"\n"
+    )
+    answer = bytearray()
+    while not answer.endswith(b"\n"):
+        chunk = lease.recv(8192)
+        assert chunk
+        answer.extend(chunk)
+    return json.loads(answer), lease
+
+
+def _fake_send(answer):
+    """Stand in for the control socket; a held request gets a real, idle lease."""
+
+    def send(value, *, hold):
+        response = answer(value)
+        if not hold:
+            return response, None
+        lease, peer = socket.socketpair()
+        peer.close()
+        return response, lease
+
+    return send
+
+
+def _wait_for(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return condition()
+
+
 def test_capability_controls_one_listener_and_spool(tmp_path):
     service, path = _service(tmp_path)
     service.start()
     try:
         assert path.stat().st_mode & 0o777 == 0o600
         step_uid = str(uuid.uuid4())
-        registration = _request(
-            path,
-            {
-                "op": "register",
-                "step_uid": step_uid,
-                "sandbox": "candidate",
-                "role": "reviewer",
-                "conversation": "candidate",
-                "key_name": "dev",
-                "attempt": 1,
-            },
-        )
+        registration, lease = _register(path, step_uid)
         assert registration["ok"]
         assert os.path.exists(registration["socket"])
         assert _request(path, {"op": "deregister", "capability": "wrong"}) == {
@@ -101,9 +141,99 @@ def test_capability_controls_one_listener_and_spool(tmp_path):
             "ok"
         ]
         assert (tmp_path / "steps" / step_uid / "candidate.jsonl").exists()
+        lease.close()
     finally:
         service.close()
     assert not path.exists()
+
+
+def test_a_closed_register_connection_reclaims_its_registration(tmp_path, caplog):
+    """A worker that dies, restarts or loses the reply never leaks its registration."""
+    service, path = _service(tmp_path)
+    service.start()
+    try:
+        step_uid = str(uuid.uuid4())
+        held = []
+        # The limit is four: without reclaiming, the fifth registration is refused.
+        for index in range(4):
+            registration, lease = _register(path, step_uid, f"box{index}")
+            assert registration["ok"]
+            held.append((registration, lease))
+        refused, extra = _register(path, step_uid, "box4")
+        assert refused == {"ok": False, "error": "registration refused"}
+        extra.close()
+        with caplog.at_level(logging.WARNING, logger="seceng_common.relay.control"):
+            registration, lease = held.pop(0)
+            lease.close()
+            assert _wait_for(lambda: not os.path.exists(registration["socket"]))
+            assert _wait_for(
+                lambda: (
+                    "relay registration reclaimed: its worker connection closed" in caplog.messages
+                )
+            )
+        # The slot is free, the capability is spent, and the spool is kept for recovery.
+        again, again_lease = _register(path, step_uid, "box4")
+        assert again["ok"]
+        assert _request(path, {"op": "deregister", "capability": registration["capability"]}) == {
+            "ok": False,
+            "error": "registration refused",
+        }
+        assert (tmp_path / "steps" / step_uid / "box0.jsonl").exists()
+        again_lease.close()
+        for _registration, other in held:
+            other.close()
+    finally:
+        service.close()
+
+
+def test_a_client_lease_ends_with_its_process(tmp_path):
+    service, path = _service(tmp_path)
+    service.start()
+    try:
+        client = RelayClient(path, timeout=5)
+        registration = client.register(
+            step_uid=str(uuid.uuid4()),
+            sandbox="candidate",
+            role="reviewer",
+            conversation="candidate",
+            key_name="dev",
+            attempt=1,
+        )
+        assert registration.lease is not None and registration.socket.exists()
+        # What the kernel does to a SIGKILLed worker's sockets.
+        registration.lease.close()
+        assert _wait_for(lambda: not registration.socket.exists())
+        with pytest.raises(RelayClientError):
+            client.deregister(registration)
+    finally:
+        service.close()
+
+
+def test_a_refused_peer_is_logged(tmp_path, caplog):
+    service, path = _service(tmp_path, allowed_uid=os.geteuid() + 1)
+    service.start()
+    try:
+        with caplog.at_level(logging.WARNING, logger="seceng_common.relay.control"):
+            assert _request(path, {"op": "anything"}) is None
+            assert _wait_for(lambda: "relay control: peer refused" in caplog.messages)
+    finally:
+        service.close()
+
+
+def test_a_refused_request_is_logged_without_content(tmp_path, caplog):
+    service, path = _service(tmp_path)
+    service.start()
+    try:
+        with caplog.at_level(logging.WARNING, logger="seceng_common.relay.control"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(path))
+                client.sendall(b'{"op":"x","op":"private-content"}\n')
+                with contextlib.suppress(ConnectionResetError):
+                    client.recv(1024)
+            assert _wait_for(lambda: "relay control: request refused" in caplog.messages)
+        assert "private-content" not in caplog.text
+    finally:
+        service.close()
 
 
 def test_wrong_peer_and_existing_or_unsafe_socket_are_rejected(tmp_path):
@@ -195,7 +325,7 @@ def test_client_falls_back_to_legacy_control_without_guessing_rejection_counts(
             "spool_usable": True,
         }
 
-    monkeypatch.setattr(client, "_request", legacy)
+    monkeypatch.setattr(client, "_send", _fake_send(legacy))
     registration = client.register(
         step_uid=str(uuid.uuid4()),
         sandbox="candidate",
@@ -258,7 +388,9 @@ def test_client_rejects_malformed_responses_and_invalid_timeouts(tmp_path, monke
             attempt=1,
         )
     monkeypatch.setattr(
-        client, "_request", lambda _: {"ok": True, "socket": "relative", "capability": "secret"}
+        client,
+        "_send",
+        _fake_send(lambda _: {"ok": True, "socket": "relative", "capability": "secret"}),
     )
     with pytest.raises(RelayClientError, match="invalid"):
         client.register(
@@ -275,18 +407,7 @@ def test_control_metrics_report_aggregate_wire_results_only(tmp_path):
     service, path = _service(tmp_path)
     service.start()
     try:
-        registration = _request(
-            path,
-            {
-                "op": "register",
-                "step_uid": str(uuid.uuid4()),
-                "sandbox": "candidate",
-                "role": "reviewer",
-                "key_name": "dev",
-                "conversation": "private-fixture",
-                "attempt": 1,
-            },
-        )
+        registration, lease = _register(path, str(uuid.uuid4()), conversation="private-fixture")
         assert registration["ok"]
         with httpx.Client(transport=httpx.HTTPTransport(uds=registration["socket"])) as client:
             assert (
@@ -307,5 +428,6 @@ def test_control_metrics_report_aggregate_wire_results_only(tmp_path):
             "unclaimed": None,
         }
         assert _request(path, {"op": "metrics", "path": "private-fixture"})["ok"] is False
+        lease.close()
     finally:
         service.close()

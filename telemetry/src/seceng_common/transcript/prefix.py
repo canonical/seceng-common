@@ -3,26 +3,53 @@
 from __future__ import annotations
 
 import hashlib
+from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from threading import Lock
 from typing import Any
 
+from seceng_common.json_codec import dumps
 from seceng_common.scrubber import Scrubber
 
 
+def _chain(messages: list[Any]) -> list[bytes]:
+    """Each prefix's digest: equal digests at a length mean equal histories up to it."""
+    chain: list[bytes] = []
+    digest = b""
+    for message in messages:
+        item = hashlib.sha256(dumps(message).encode("utf-8")).digest()
+        digest = hashlib.sha256(digest + item).digest()
+        chain.append(digest)
+    return chain
+
+
 class PrefixEncoder:
-    """Encode histories only after redaction; one prior history per conversation.
+    """Encode histories only after redaction, each as the delta from an earlier call.
 
     The encoder owns the scrubbing of the conversation name and the messages:
     callers pass them raw, so two names that redact alike are told apart by the
     raw name's digest. ``cut``, if given, is applied to the scrubbed messages.
+    Without a scrubber, the persisted record must be scrubbed by its writer.
+
+    A call extends the longest history among the conversation's last
+    ``candidates`` calls, so sessions interleaved under one name each still
+    deduplicate. Only each call's digest chain is kept, never its history.
     """
 
-    def __init__(self, scrubber: Scrubber, *, cut: Callable[[Any], Any] | None = None) -> None:
+    def __init__(
+        self,
+        scrubber: Scrubber | None,
+        *,
+        cut: Callable[[Any], Any] | None = None,
+        candidates: int = 1,
+    ) -> None:
+        if type(candidates) is not int or candidates < 1:
+            raise ValueError("candidates must be a positive integer")
         self._scrubber = scrubber
         self._cut = cut
-        self._previous: dict[str, tuple[int, list[Any]]] = {}
+        self._candidates = candidates
+        self._previous: dict[str, deque[tuple[int, int, bytes]]] = {}
         self._identities: dict[str, bytes] = {}
         self._last_seq = -1
         self._lock = Lock()
@@ -42,27 +69,24 @@ class PrefixEncoder:
         with self._lock:
             if seq <= self._last_seq:
                 raise ValueError("sequence must increase across the transcript")
-            name = self._scrubber.text(conversation)
+            name = conversation if self._scrubber is None else self._scrubber.text(conversation)
             identity = hashlib.sha256(conversation.encode("utf-8")).digest()
             if name in self._identities and self._identities[name] != identity:
                 raise ValueError("conversation identifiers collide after redaction")
-            clean = self._scrubber.value(messages)
+            clean = messages if self._scrubber is None else self._scrubber.value(messages)
             if self._cut is not None:
                 clean = self._cut(clean)
-            previous = self._previous.get(name)
+            if not isinstance(clean, list):
+                raise ValueError("messages must stay a list")
+            chain = _chain(clean)
+            previous = self._previous.get(name, deque(maxlen=self._candidates))
             prefix_seq = None
             prefix_len = 0
-            if previous is not None:
-                old_seq, old_messages = previous
+            for old_seq, old_len, old_digest in previous:
                 if seq <= old_seq:
                     raise ValueError("sequence must increase within a conversation")
-                if (
-                    old_messages
-                    and len(clean) >= len(old_messages)
-                    and clean[: len(old_messages)] == old_messages
-                ):
-                    prefix_seq = old_seq
-                    prefix_len = len(old_messages)
+                if prefix_len < old_len <= len(clean) and chain[old_len - 1] == old_digest:
+                    prefix_seq, prefix_len = old_seq, old_len
             record = {
                 "conversation": name,
                 "seq": seq,
@@ -73,7 +97,9 @@ class PrefixEncoder:
             # A dropped record cannot become a reference: readers could never
             # reconstruct a later request pointing at it.
             persist(deepcopy(record))
-            self._previous[name] = (seq, deepcopy(clean))
+            if clean:
+                previous.append((seq, len(clean), chain[-1]))
+            self._previous[name] = previous
             self._identities[name] = identity
             self._last_seq = seq
             return record

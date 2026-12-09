@@ -117,9 +117,11 @@ class StepRecording:
                 self.scrubber,
                 max_record_bytes=_LINE_LIMIT,
                 max_total_bytes=_LIMIT,
+                prefix_histories=True,
             )
             self._journal = StepJournal(
-                AsyncRelaySpool(spool, queue_size=8, max_record_bytes=_LINE_LIMIT),
+                # A burst of hundreds of tool results is queued whole (64 MiB of records).
+                AsyncRelaySpool(spool, max_record_bytes=_LINE_LIMIT),
                 self.scrubber,
                 max_string_bytes=4 * 1024 * 1024,
             )
@@ -233,6 +235,13 @@ class StepRecording:
         lost from no calls at all. When nothing was published, ``transcript_error``
         names the failure class and a fixed warning is logged; ``calls`` is sent
         only with a registered artifact, which VMP requires for a call index.
+
+        The step's journal is drained in full first, however long its writer
+        takes: a burst of records is never cut short by a deadline. A journal
+        or sandbox spool that still cannot be merged whole (its writer died,
+        its spool failed, or the relay could not drain it) contributes its
+        durable prefix, every record it lost is counted, and the transcript is
+        published with ``transcript_error`` set, never as a clean success.
         """
         with self._lock:
             if self._finished:
@@ -247,12 +256,11 @@ class StepRecording:
             if self._tmp is None or self._journal is None:
                 raise OSError("recording unavailable")
             root = Path(self._tmp.name)
-            drained = self._journal.close(2.0)
+            # No deadline: local writes only, about 13 s for a full 64 MiB queue.
+            drained = self._journal.close(None)
             losses = self._journal.counters()
-            # Every record still queued in an undrained journal is lost, not just one.
-            dropped = (
-                self._drops + losses["dropped"] + (0 if drained else max(1, losses["pending"]))
-            )
+            dropped = self._drops + losses["refused"]
+            incomplete: str | None = None
             writer = TranscriptWriter(
                 root / "transcript.jsonl.gz",
                 self.scrubber,
@@ -264,8 +272,10 @@ class StepRecording:
             with ExitStack() as stack:
                 remaining = _LIMIT
 
-                def claim(directory: Path, name: str, *, local: bool = False) -> int:
-                    """Claim a spool; return how many model calls it holds."""
+                def claim(
+                    directory: Path, name: str, *, local: bool = False, whole: bool = True
+                ) -> tuple[int, int]:
+                    """Claim a spool, or only its durable prefix; return its records and calls."""
                     nonlocal remaining
                     item = stack.enter_context(
                         claim_spools(
@@ -275,33 +285,51 @@ class StepRecording:
                             max_total_bytes=remaining,
                             max_record_bytes=_LINE_LIMIT,
                             record_types=JOURNAL_RECORD_TYPES if local else frozenset({"llm_call"}),
+                            durable_prefix=not whole,
                         )
                     )
                     remaining -= item.size_bytes
                     claims.append(item)
-                    return sum(r.record_type == "llm_call" for r in item.records)
+                    calls = sum(r.record_type == "llm_call" for r in item.records)
+                    return len(item.records), calls
 
-                local_calls = 0
-                if drained:
-                    try:
-                        local_calls = claim(root, "agent.jsonl", local=True)
-                    except Exception:
-                        dropped += 1
-                # Refused local calls are already in ``dropped``; queued ones that never
-                # reached the merged file are not. Either keeps the call index incomplete.
+                local_records = local_calls = 0
+                try:
+                    local_records, local_calls = claim(
+                        root, "agent.jsonl", local=True, whole=drained
+                    )
+                except Exception:
+                    drained = False
+                if not drained:
+                    incomplete = "JournalIncomplete"
+                # Accepted records the merged file does not hold: queued when its writer
+                # died, failed in it, or lost with its spool. Refused ones are counted above.
+                dropped += max(0, losses["accepted"] - local_records)
                 unmerged = max(0, losses["llm_calls_submitted"] - local_calls)
                 lost_calls = losses["llm_calls_refused"] + unmerged
                 # The calls of a sandbox still open cannot be counted; at least one is unknown.
-                unrecorded = unmerged + still_open
+                # Unmerged local calls are already dropped records: counted once, as calls too.
+                unrecorded = still_open
                 lost_calls += still_open
                 for name, capture in boxes.items():
-                    if capture is None:
-                        dropped += 1
-                        continue
+                    whole = capture is not None and capture.drained and capture.spool_usable
                     recorded = 0
-                    if self.relay_root is not None and capture.drained and capture.spool_usable:
-                        with suppress(Exception):
-                            recorded = claim(self.relay_root, name + ".jsonl")
+                    if self.relay_root is not None:
+                        # Not drained: what the relay wrote before it cut, once it closed the
+                        # spool behind it. The records it had not written by then, and those of
+                        # calls still running, go to a late spool, never merged: this transcript
+                        # is published while it is still written.
+                        try:
+                            recorded = claim(self.relay_root, name + ".jsonl", whole=whole)[1]
+                        except Exception:
+                            whole = False
+                    if not whole:
+                        incomplete = incomplete or "RelaySpoolIncomplete"
+                    if capture is None:
+                        # The relay gave no count: at least one record and call are unknown.
+                        dropped += 1
+                        lost_calls += 1
+                        continue
                     unrecorded += max(0, capture.observed - recorded)
                     lost_calls += max(0, capture.observed - recorded)
                 writer.account_journal_losses(
@@ -318,6 +346,13 @@ class StepRecording:
                 artifact = str(uuid.UUID(upload(writer.path)))
                 self.usage.update(transcript_artifact_id=artifact, calls=writer.call_summaries())
                 published = True
+                if incomplete is not None:
+                    # Published, but not whole: VMP must not read it as a clean success.
+                    self.usage["transcript_error"] = incomplete
+                    logger.warning(
+                        "Step transcript was published incomplete",
+                        extra={"error.class": incomplete},
+                    )
                 try:
                     for item in claims:
                         item.acknowledge()

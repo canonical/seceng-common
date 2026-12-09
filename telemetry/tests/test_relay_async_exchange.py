@@ -165,3 +165,41 @@ def test_completion_callback_runs_once_after_a_successful_submission():
     assert observer.close(3)
     assert observer.close(3)
     assert completed == [True]
+
+
+def _count_gets(owner):
+    """Count the writer's queue reads or waits from now on: an idle blocking reader makes none."""
+    calls = []
+    waiter = owner._queue if hasattr(owner, "_queue") else owner._ready
+    name = "get" if hasattr(owner, "_queue") else "wait"
+    original = getattr(waiter, name)
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        return original(*args, **kwargs)
+
+    setattr(waiter, name, counted)
+    return calls
+
+
+def test_idle_recording_threads_block_instead_of_polling(tmp_path):
+    import time
+
+    from seceng_common.relay.async_spool import AsyncRelaySpool
+    from seceng_common.relay.spool import RelaySpool
+    from seceng_common.scrubber import Scrubber
+
+    step = tmp_path / "step"
+    step.mkdir(mode=0o700)
+    spool = AsyncRelaySpool(
+        RelaySpool(step / "box.jsonl", Scrubber([]), max_record_bytes=4096),
+        max_record_bytes=4096,
+    )
+    observer = _observer(spool)
+    time.sleep(0.05)
+    spool_gets, observer_gets = _count_gets(spool), _count_gets(observer)
+    time.sleep(0.5)
+    assert spool_gets == [] and observer_gets == []
+    observer.finish(status_code=200)
+    assert observer.close(2) and spool.close(2)
+    assert spool.pending == 0
