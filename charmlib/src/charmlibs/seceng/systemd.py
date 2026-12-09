@@ -14,6 +14,7 @@ distribution and a host missing it is not one to guess ownership on.
 from __future__ import annotations
 
 __all__ = [
+    'ServiceState',
     'SystemDError',
     'SystemDService',
 ]
@@ -36,6 +37,15 @@ _NAME_PATTERN = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9:_.@-]*\Z')
 # Bound for every systemctl call; without it a unit whose start job hangs would
 # block the hook until Juju kills the whole dispatch.
 _TIMEOUT_SECONDS = 300
+_ACTIVE_STATES = frozenset({'active', 'reloading', 'inactive', 'failed', 'activating', 'deactivating', 'maintenance'})
+_INVOCATION = re.compile(r'\A(?:[0-9a-f]{32})?\Z')
+
+
+class ServiceState(typing.NamedTuple):
+    """systemd's ActiveState for a unit, and the InvocationID of its latest start ('' if none)."""
+
+    active: str
+    invocation: str
 
 
 class SystemDError(Exception):
@@ -115,6 +125,31 @@ class SystemDService:
     def restart(self) -> None:
         """Restart the unit, starting it if it is not running. Raises SystemDError."""
         self._systemctl('restart', self.name)
+
+    def queue_restart(self) -> None:
+        """Ask systemd to restart the unit, and return without waiting for it.
+
+        systemd stops a running unit first, waiting as long as its
+        TimeoutStopSec allows, so a worker draining for hours holds no hook.
+        A request while a restart is pending joins it. Raises SystemDError.
+        """
+        self._systemctl('restart', '--no-block', self.name)
+
+    def queue_stop(self) -> None:
+        """Ask systemd to stop the unit, and return without waiting for it. Raises SystemDError."""
+        self._systemctl('stop', '--no-block', self.name)
+
+    def state(self) -> ServiceState:
+        """Return the unit's ActiveState and latest InvocationID, or raise SystemDError."""
+        result = self._run_systemctl('show', '--property=ActiveState,InvocationID', self.name, timeout=2)
+        try:
+            fields = dict(line.split('=', 1) for line in result.stdout.decode('ascii').splitlines())
+            state = ServiceState(fields['ActiveState'], fields['InvocationID'])
+        except (UnicodeDecodeError, ValueError, KeyError) as err:
+            raise SystemDError(f'systemctl returned an invalid state for {self.name}') from err
+        if state.active not in _ACTIVE_STATES or not _INVOCATION.match(state.invocation):
+            raise SystemDError(f'systemctl returned an invalid state for {self.name}')
+        return state
 
     def daemon_reload(self) -> None:
         """Make systemd re-read every unit definition from disk.

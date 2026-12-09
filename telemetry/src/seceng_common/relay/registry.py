@@ -49,6 +49,10 @@ _SANDBOX = re.compile(rf"(?!.*{re.escape(LATE_SUFFIX)}\Z)[A-Za-z0-9][A-Za-z0-9_.
 #: registration slot is reported as stuck. It stays held: the resources it
 #: names are still in use.
 _RETIRE_SECONDS = 300.0
+#: How long deregistration waits for calls still in flight upstream. Their end
+#: depends on the provider, so the wait stays short; finishing the records and
+#: draining the spool, which is local work, gets the rest of the drain timeout.
+INFLIGHT_SECONDS = 2.0
 
 
 class RegistrationError(Exception):
@@ -135,6 +139,9 @@ class RelayRegistry:
     ``<sandbox>.late.jsonl`` beside it, kept for recovery. Otherwise the spool
     must not be merged. ``budget``, if given, bounds the connections and request
     bodies of every listener together.
+
+    Deregistration takes at most ``drain_timeout``: calls still in flight get
+    ``INFLIGHT_SECONDS`` of it, and writing the spool gets the rest.
     """
 
     def __init__(
@@ -273,7 +280,7 @@ class RelayRegistry:
                         api_key=self._api_key,
                         transport=self._transport,
                         observer_factory=capture,
-                        observer_drain_timeout=self._drain_timeout,
+                        observer_drain_timeout=min(self._drain_timeout, INFLIGHT_SECONDS),
                         span_factory=span_factory,
                         metrics=self.metrics,
                         budget=self._budget,
@@ -330,6 +337,7 @@ class RelayRegistry:
         delays another's registration; its slot stays taken until it drains.
         """
         identity = (step_uid, sandbox)
+        deadline = time.monotonic() + self._drain_timeout
         with self._lock:
             entry = self._registrations.pop(identity, None)
             if entry is None:
@@ -342,7 +350,7 @@ class RelayRegistry:
                 entry.capture.prioritise()
                 entry.listener.__exit__(None, None, None)
             finally:
-                result = entry.capture.close(self._drain_timeout)
+                result = entry.capture.close(max(0.0, deadline - time.monotonic()))
             finished = result.drained and entry.capture.spool_finished
         finally:
             if finished:

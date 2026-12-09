@@ -13,27 +13,63 @@ restarts it.
 ## Relay restart policy
 
 A relay restart cuts every sandbox registered with it: their listeners close
-and their model calls fail. So the charm holds a restart while any sandbox is
-registered.
+and their model calls fail. A worker restart that cancels its activities cuts
+them too. So neither restarts while a sandbox runs: the worker drains first,
+then the worker and the relay restart together.
 
-- **What is held.** Any change to the relay's unit or to its environment:
-  a new worker release, new limits, and an OpenRouter key rotation alike. The
-  charm asks the relay how many sandboxes are registered (the control socket's
-  `registrations` op) and restarts it only at zero. A held restart runs at
-  the next update-status hook, or the next configuration change, that finds
-  none registered.
-- **What the unit shows.** While a restart is held the unit is in maintenance
-  with `relay restart held: N sandboxes still running` (or `... running
-  sandboxes cannot be counted`). The relay keeps running with its old unit and
-  its old key until then.
+- **What restarts this way.** Any change to the relay's unit or environment
+  (a new worker release, new limits, an OpenRouter key rotation) and any
+  change to the worker's own unit, environment or release.
+- **The drain.** The charm asks systemd to restart the worker and returns
+  (`systemctl restart --no-block`), so no hook waits for the drain. systemd
+  sends the worker SIGTERM, and the worker drains: it takes no new task and
+  lets every running activity finish, sandboxes included
+  (`seceng_common.temporal_drain`, with the worker's
+  `graceful_shutdown_timeout` set to its longest activity's start-to-close
+  timeout). Its unit's `KillMode=mixed` keeps SIGTERM away from the
+  activities' own processes, and its `TimeoutStopSec` outlasts the drain
+  (`charmlibs.seceng.drain.stop_timeout_seconds`), so systemd never kills it
+  midway. An activity still running when the drain runs out is cancelled, as
+  its start-to-close timeout would have ended it anyway, so the restart always
+  happens.
+- **The relay restarts with the worker.** The charm writes the relay's new
+  unit and environment at once; systemd reads them only when it starts the
+  relay, so the running relay keeps its old unit and key, and the restart is
+  held. Once the old worker has exited, the worker unit's `ExecStartPre`
+  (`charmlibs.seceng.relay.prestart_command`) restarts the relay, but only if
+  nothing is registered with it, and waits until it answers. Only then does
+  the new worker start, so it never registers a sandbox with a relay about to
+  restart. A charm never restarts a running relay itself while its worker
+  drains.
+- **What the unit shows.** Maintenance while the restart is pending: `key
+  change pending: draining, N sandboxes still running` (or `restart
+  pending: ...`, then `... starting the worker`). A held relay restart with no
+  worker restart pending shows `relay restart held: N sandboxes still running`
+  (or `... running sandboxes cannot be counted`). Blocked still wins.
 - **Key rotation.** Do not revoke the old key until the unit no longer shows
-  the held restart: the running relay still uses it.
-- **If the count cannot be read.** When the relay is running but does not
-  answer the count (a hung or older relay), the charm cannot tell whether a
-  restart would cut a sandbox, so it holds the restart, logs that, and the
-  unit shows that the sandboxes cannot be counted. Restart the relay by hand
-  (`systemctl restart seceng-relay`) only once no step is running on the unit.
-- **What is not held.** A crash restart (`Restart=on-failure`) still cuts every
-  sandbox: the relay is gone either way. Turning recording off, or removing
-  the charm, stops the relay at once. A relay that is not running restarts
-  at once.
+  the pending key change: the draining worker and the running relay still use
+  it.
+- **The update-status pickup is the safety net.** A held relay restart the
+  `ExecStartPre` could not apply (something still registered, or the relay
+  did not answer), or one held with no worker restart pending, runs at the
+  next update-status hook that finds nothing registered. A charm that does
+  not drain its worker (no `worker_service`) relies on it alone, as before.
+  It never acts while a worker drain is pending: the drain applies it.
+- **What is not held.** A crash restart (`Restart=on-failure`) of either
+  service is not drained: the process is gone either way. Turning recording
+  off stops the relay at once. A relay that is not running starts at once.
+- **Removal.** Removing the charm stops the worker without waiting: it
+  drains in the background. The relay stops only once the worker has
+  exited, from the worker unit's `ExecStopPost`
+  (`charmlibs.seceng.relay.poststop_command`), so the sandboxes the drain
+  waits for keep their model route. A worker that is not running has its
+  relay removed at once.
+- **What a drain costs.** A draining worker takes no new task, for as long
+  as its longest running activity takes. An application with a single unit
+  therefore polls nothing until the drain ends, and its queued work waits.
+  Run two units where that matters, so one keeps polling while a host
+  reboot or a unit's removal drains the other. A change to the
+  application's configuration reaches every unit at once, and so drains
+  them all together.
+- **Host shutdown.** systemd also gives the worker its full `TimeoutStopSec`
+  when the host shuts down, so a reboot waits for the drain too.

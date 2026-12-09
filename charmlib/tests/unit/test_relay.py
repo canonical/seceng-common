@@ -78,6 +78,8 @@ def test_the_relay_runs_as_its_own_hardened_user(
         'MALLOC_ARENA_MAX=2',
         'TasksMax=4096',
         'SECENG_RELAY_ALLOWED_UID=0',
+        # Deregistration drains the spool for up to 30 s; the workers wait 45 s for it.
+        'SECENG_RELAY_DRAIN_SECONDS=30 ',
     ):
         assert directive in unit
     assert 'PrivateTmp' not in unit and 'MAX_HOST_REQUEST_BYTES' not in unit
@@ -223,10 +225,14 @@ def test_a_restart_is_held_while_sandboxes_are_registered(
     before = service.definition.read_text()
     control['active'] = 2
     calls = fake_subprocess(_running)
+    applied = service.applied.read_text()
     with caplog.at_level(logging.WARNING, logger='charmlibs.seceng.relay'):
-        service.configure(enabled=True, version='0.9', agent_env=service.root / 'agent.env')
+        # Held; a charm without a worker to drain waits for the update pickup.
+        assert not service.configure(enabled=True, version='0.9', agent_env=service.root / 'agent.env')
     assert _restarts(calls) == 0
-    assert service.definition.read_text() == before and '/venvs/1.0/' in before
+    # Staged for the next start: the running relay keeps the unit it started from.
+    assert '/venvs/1.0/' in before and '/venvs/0.9/' in service.definition.read_text()
+    assert service.applied.read_text() == applied and service.running_version.read_text() == '1.0\n'
     assert service.pending.stat().st_mode & 0o777 == 0o600
     assert control['requests'] == [b'{"op":"registrations"}\n']
     assert caplog.messages == [
@@ -264,14 +270,16 @@ def test_a_key_rotation_during_a_running_sandbox_does_not_restart(
     agent_env.write_text(_AGENT_ENV.replace('fixture-key', 'rotated-key'))
     control['active'] = 1
     calls = fake_subprocess(_running)
+    applied = service.applied.read_text()
     service.configure(enabled=True, version='1.0', agent_env=agent_env)
-    assert _restarts(calls) == 0
-    # The running relay keeps the old key until the held restart runs.
-    assert 'OPENROUTER_API_KEY=fixture-key' in service.environment.read_text()
+    # The running relay keeps the old key until the held restart runs: systemd reads
+    # the staged environment only when it starts the relay again.
+    assert _restarts(calls) == 0 and service.applied.read_text() == applied
+    assert 'OPENROUTER_API_KEY=rotated-key' in service.environment.read_text()
     assert service.held_status() == ops.MaintenanceStatus('relay restart held: 1 sandbox still running')
     control['active'] = 0
     assert not service.apply_pending()
-    assert 'OPENROUTER_API_KEY=rotated-key' in service.environment.read_text() and _restarts(calls) == 1
+    assert _restarts(calls) == 1 and service.applied.read_text() != applied
 
 
 def test_an_uncountable_relay_holds_its_restart_and_says_so(
@@ -348,3 +356,264 @@ def test_the_unit_status_shows_the_held_restart(
     control['active'] = 0
     state = ctx.run(ctx.on.update_status(), testing.State())
     assert _restarts(calls) == 1 and isinstance(state.unit_status, ops.UnknownStatus)
+
+
+@pytest.fixture
+def wired(service: RecordingService) -> RecordingService:
+    """Return the relay of a charm that drains its worker, which applies a held restart."""
+    return RecordingService(service.root, 'backporter', service.definition.parent, worker_service='backporter')
+
+
+def test_a_running_relay_is_never_restarted_from_a_hook_when_the_worker_drains(
+    wired: RecordingService,
+    fake_subprocess: FakeSubprocess,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _installed(wired, fake_subprocess, monkeypatch)
+    state: dict[str, typing.Any] = {'active': 0}
+    wired.control = tmp_path / 'w.sock'
+    agent_env = wired.root / 'agent.env'
+    agent_env.write_text(_AGENT_ENV.replace('fixture-key', 'rotated-key'))
+    calls = fake_subprocess(_running)
+    with _relay_control(wired.control, state), caplog.at_level(logging.WARNING, logger='charmlibs.seceng.relay'):
+        # Nothing is registered, yet a worker may register between the count and a
+        # restart: the worker's drained restart applies it instead, race-free.
+        assert wired.configure(enabled=True, version='1.0', agent_env=agent_env)
+    assert _restarts(calls) == 0 and 'requests' not in state
+    assert wired.pending.exists() and 'OPENROUTER_API_KEY=rotated-key' in wired.environment.read_text()
+    assert caplog.messages == [
+        'Relay restart held for backporter until backporter restarts after its drain, '
+        'so the new unit and key are not live yet'
+    ]
+
+
+def test_a_stopped_relay_starts_at_once_even_when_the_worker_drains(
+    wired: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed(wired, fake_subprocess, monkeypatch)
+    calls = fake_subprocess(lambda argv: 3 if 'is-active' in argv else 0)
+    assert not wired.configure(enabled=True, version='0.9', agent_env=wired.root / 'agent.env')
+    assert _restarts(calls) == 1 and not wired.pending.exists()
+
+
+def test_the_update_pickup_waits_while_the_worker_drains(
+    wired: RecordingService,
+    fake_subprocess: FakeSubprocess,
+    monkeypatch: pytest.MonkeyPatch,
+    control: dict[str, typing.Any],
+) -> None:
+    from charmlibs.seceng import drain
+
+    _installed(wired, fake_subprocess, monkeypatch)
+    wired.control = control_path = wired.root.parent / 'c.sock'
+    assert control_path.exists()
+    assert wired.configure(enabled=True, version='0.9', agent_env=wired.root / 'agent.env')
+    record = wired.root / drain.RECORD
+    record.write_text(json.dumps({'reason': 'restart', 'invocation': ''}))
+    calls = fake_subprocess(_running)
+    # The worker's ExecStartPre applies it; the drain status already says what waits.
+    assert wired.apply_pending() and _restarts(calls) == 0
+    assert wired.held_status() is None
+    # A restart the ExecStartPre left held, or with no worker restart pending: the safety net.
+    record.unlink()
+    assert not wired.apply_pending() and _restarts(calls) == 1
+    assert wired.running_version.read_text() == '0.9\n'
+
+
+def test_the_worker_runs_a_copy_of_the_restart_step_before_it_starts(
+    wired: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from charmlibs.seceng import _relay_restart
+
+    _installed(wired, fake_subprocess, monkeypatch)
+    assert wired.prestart.read_text() == pathlib.Path(_relay_restart.__file__).read_text()
+    assert wired.prestart.stat().st_mode & 0o777 == 0o700
+    assert relay.prestart_command(wired.root) == f'/usr/bin/python3 -I {wired.root}/.relay-restart.py'
+    compile(wired.prestart.read_text(), str(wired.prestart), 'exec')
+    wired.configure(enabled=False, version='', agent_env=wired.root / 'agent.env')
+    assert not wired.prestart.exists()
+
+
+def _held(root: pathlib.Path, version: str = '0.9') -> None:
+    (root / '.relay-pending.json').write_text(json.dumps({'version': version, 'digest': 'd' * 64}))
+
+
+def test_the_restart_step_restarts_an_idle_relay_and_waits_for_it_to_answer(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess
+) -> None:
+    from charmlibs.seceng import _relay_restart
+
+    state: dict[str, typing.Any] = {'active': 0}
+    socket_path = tmp_path / 'r.sock'
+    _held(tmp_path)
+    calls = fake_subprocess(_running)
+    with _relay_control(socket_path, state):
+        assert _relay_restart.restart_if_idle(tmp_path, control=socket_path)
+    assert [call.argv[1:] for call in calls] == [['is-active', '--quiet', 'seceng-relay'], ['restart', 'seceng-relay']]
+    # Asked once before the restart and once after: it answers, so the worker may start.
+    assert state['requests'] == [b'{"op":"registrations"}\n'] * 2
+    assert (tmp_path / '.relay-applied').read_text() == 'd' * 64
+    assert (tmp_path / '.relay-applied').stat().st_mode & 0o777 == 0o600
+    assert (tmp_path / '.relay-version').read_text() == '0.9\n'
+    assert not (tmp_path / '.relay-pending.json').exists()
+    assert _relay_restart.restart_if_idle(tmp_path, control=socket_path) and len(calls) == 2
+
+
+@pytest.mark.parametrize('registered', [2, None])
+def test_the_restart_step_holds_while_registrations_remain_or_cannot_be_counted(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess, registered: int | None
+) -> None:
+    from charmlibs.seceng import _relay_restart
+
+    socket_path = tmp_path / 'r.sock'
+    _held(tmp_path)
+    calls = fake_subprocess(_running)
+    with contextlib.ExitStack() as stack:
+        if registered is not None:
+            stack.enter_context(_relay_control(socket_path, {'active': registered}))
+        assert not _relay_restart.restart_if_idle(tmp_path, control=socket_path)
+    assert [call.argv[1:] for call in calls] == [['is-active', '--quiet', 'seceng-relay']]
+    assert (tmp_path / '.relay-pending.json').exists() and not (tmp_path / '.relay-applied').exists()
+
+
+def test_the_restart_step_starts_a_stopped_relay_and_records_it_when_it_does_not_answer(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess, caplog: pytest.LogCaptureFixture
+) -> None:
+    from charmlibs.seceng import _relay_restart
+
+    _held(tmp_path)
+    calls = fake_subprocess(lambda argv: 3 if 'is-active' in argv else 0)
+    with caplog.at_level(logging.WARNING):
+        assert _relay_restart.restart_if_idle(
+            tmp_path, control=tmp_path / 'absent.sock', ready_seconds=0.3, sleep=lambda _s: None
+        )
+    assert [call.argv[1:] for call in calls][-1] == ['restart', 'seceng-relay']
+    assert 'Restarted relay did not answer in time' in caplog.messages
+    assert (tmp_path / '.relay-version').read_text() == '0.9\n'
+
+
+def test_the_restart_step_never_stops_the_worker_from_starting(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpy
+
+    from charmlibs.seceng import _relay_restart
+
+    copy = tmp_path / '.relay-restart.py'
+    copy.write_text(pathlib.Path(_relay_restart.__file__).read_text())
+    calls = fake_subprocess(_running)
+    for pending in (None, '{', json.dumps({'version': '0.9', 'digest': 'd' * 64})):
+        if pending is not None:
+            (tmp_path / '.relay-pending.json').write_text(pending)
+        # Run as systemd runs it: nothing held, an unreadable record, a running relay
+        # whose registrations cannot be counted. Each exits 0, restarting nothing.
+        with pytest.raises(SystemExit) as exited:
+            runpy.run_path(str(copy), run_name='__main__')
+        assert exited.value.code == 0
+    assert all(call.argv[1] == 'is-active' for call in calls)
+
+
+def test_a_restart_already_held_asks_for_no_second_worker_restart(
+    wired: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed(wired, fake_subprocess, monkeypatch)
+    agent_env = wired.root / 'agent.env'
+    agent_env.write_text(_AGENT_ENV.replace('fixture-key', 'rotated-key'))
+    calls = fake_subprocess(_running)
+    assert wired.configure(enabled=True, version='1.0', agent_env=agent_env)
+    reloads = sum(call.argv[1:2] == ['daemon-reload'] for call in calls)
+    # Every later hook: nothing new to stage, so no new drain and no reload.
+    assert not wired.configure(enabled=True, version='1.0', agent_env=agent_env)
+    assert sum(call.argv[1:2] == ['daemon-reload'] for call in calls) == reloads == 1
+    # A second rotation while the first is held is a new restart to drain for.
+    agent_env.write_text(_AGENT_ENV.replace('fixture-key', 'rotated-again'))
+    assert wired.configure(enabled=True, version='1.0', agent_env=agent_env)
+    assert _restarts(calls) == 0
+
+
+def test_a_drain_names_what_the_relay_serves() -> None:
+    # The charms that run the relay name it from here, keeping the word out of their own code.
+    assert relay.REGISTERED == ('sandbox', 'sandboxes')
+
+
+_DRAINING = b'ActiveState=deactivating\nInvocationID=' + b'a' * 32 + b'\n'
+_STOPPED = b'ActiveState=inactive\nInvocationID=\n'
+
+
+def test_a_removal_waits_for_the_worker_to_drain_and_its_stop_runs_it(
+    wired: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from charmlibs.seceng import _relay_restart
+
+    _installed(wired, fake_subprocess, monkeypatch)
+    calls = fake_subprocess(_running, stdout=_DRAINING)
+    wired.remove()
+    # The worker still drains: its sandboxes keep their model route.
+    assert not any('disable' in call.argv for call in calls)
+    assert wired.definition.exists() and wired.environment.exists()
+    assert relay.poststop_command(wired.root) == f'/usr/bin/python3 -I {wired.root}/.relay-restart.py --after-stop'
+    # The worker's ExecStopPost, once it has exited.
+    calls = fake_subprocess(_running)
+    assert _relay_restart.remove_if_marked(wired.root)
+    assert [call.argv[1:] for call in calls] == [['disable', '--now', 'seceng-relay']]
+    for path in (wired.definition, wired.environment, wired.prestart, wired.running_version, wired.removal):
+        assert not path.exists()
+    # Every later stop of the worker removes nothing.
+    assert not _relay_restart.remove_if_marked(wired.root)
+
+
+def test_a_stopped_worker_has_its_relay_removed_at_once(
+    wired: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _installed(wired, fake_subprocess, monkeypatch)
+    calls = fake_subprocess(_running, stdout=_STOPPED)
+    wired.remove()
+    assert ['disable', '--now', 'seceng-relay.service'] in [call.argv[1:4] for call in calls]
+    assert not wired.definition.exists() and not wired.removal.exists()
+
+
+def test_a_relay_configured_again_before_the_worker_stops_is_kept(
+    wired: RecordingService, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from charmlibs.seceng import _relay_restart
+
+    _installed(wired, fake_subprocess, monkeypatch)
+    fake_subprocess(_running, stdout=_DRAINING)
+    wired.remove()
+    fake_subprocess(_running)
+    wired.configure(enabled=True, version='1.0', agent_env=wired.root / 'agent.env')
+    calls = fake_subprocess(_running)
+    assert not _relay_restart.remove_if_marked(wired.root)
+    assert calls == [] and wired.definition.exists()
+
+
+def test_the_stop_step_never_fails_the_worker_unit(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpy
+
+    from charmlibs.seceng import _relay_restart
+
+    copy = tmp_path / '.relay-restart.py'
+    copy.write_text(pathlib.Path(_relay_restart.__file__).read_text())
+    monkeypatch.setattr(sys, 'argv', [str(copy), '--after-stop'])
+    calls = fake_subprocess(lambda argv: 1)
+    unit = str(tmp_path / 'seceng-relay.service')
+    marks = (
+        None,
+        '{',
+        json.dumps({'unit': '/etc/systemd/system/other.service', 'files': []}),
+        json.dumps({'unit': unit, 'files': ['/etc/passwd']}),
+        # A systemctl that cannot stop the relay: the mark stays for the next stop.
+        json.dumps({'unit': unit, 'files': [str(copy)]}),
+    )
+    for mark in marks:
+        if mark is not None:
+            (tmp_path / '.relay-remove.json').write_text(mark)
+        with pytest.raises(SystemExit) as exited:
+            runpy.run_path(str(copy), run_name='__main__')
+        assert exited.value.code == 0
+    assert [call.argv[1:] for call in calls] == [['disable', '--now', 'seceng-relay']]
+    assert copy.exists() and (tmp_path / '.relay-remove.json').exists()

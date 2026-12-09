@@ -38,23 +38,32 @@ class RelayRegistration:
 
 
 class RelayClient:
-    """Send one bounded request per connection; never retry uncertain requests."""
+    """Send one bounded request per connection; never retry uncertain requests.
 
-    def __init__(self, path: Path, *, timeout: float) -> None:
-        if (
-            type(timeout) not in (int, float)
-            or not math.isfinite(timeout)
-            or not 0 < timeout <= 300
+    ``timeout`` bounds each request. ``deregister_timeout``, if given, bounds
+    deregistration instead, which waits while the relay finishes the
+    sandbox's records and drains its spool: set it above the relay's drain
+    timeout.
+    """
+
+    def __init__(
+        self, path: Path, *, timeout: float, deregister_timeout: float | None = None
+    ) -> None:
+        deregister_timeout = timeout if deregister_timeout is None else deregister_timeout
+        if any(
+            type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 300
+            for value in (timeout, deregister_timeout)
         ):
             raise ValueError("invalid relay control timeout")
         self._path = path
         self._timeout = timeout
+        self._deregister_timeout = deregister_timeout
 
-    def _request(self, value: dict[str, Any]) -> dict[str, Any]:
-        return self._send(value, hold=False)[0]
+    def _request(self, value: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+        return self._send(value, hold=False, timeout=timeout)[0]
 
     def _send(
-        self, value: dict[str, Any], *, hold: bool
+        self, value: dict[str, Any], *, hold: bool, timeout: float | None = None
     ) -> tuple[dict[str, Any], socket.socket | None]:
         """Send one request; with ``hold``, return its still open connection too."""
         connection: socket.socket | None = None
@@ -63,7 +72,7 @@ class RelayClient:
             if len(wire) > _LIMIT:
                 raise ValueError
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            connection.settimeout(self._timeout)
+            connection.settimeout(self._timeout if timeout is None else timeout)
             connection.connect(str(self._path))
             connection.sendall(wire)
             data = bytearray()
@@ -143,7 +152,7 @@ class RelayClient:
         """Close one listener and return whether its retained spool can be merged."""
         request: dict[str, Any] = {"op": "deregister", "capability": registration.capability}
         try:
-            response = self._request(request)
+            response = self._request(request, timeout=self._deregister_timeout)
         finally:
             # After the reply, or after a failure: either way the lease is over,
             # and a registration still active is reclaimed by the relay.

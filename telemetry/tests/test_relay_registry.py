@@ -622,6 +622,98 @@ def test_a_drain_that_never_finishes_is_bounded_and_reported(tmp_path, monkeypat
         _register(registry, step_uid, "next")
 
 
+def test_a_call_still_in_flight_holds_deregistration_only_briefly(tmp_path):
+    import threading
+    import time
+
+    from seceng_common.relay import registry as registry_module
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    entered, release = threading.Event(), threading.Event()
+
+    def upstream(request):
+        entered.set()
+        release.wait(30)
+        return httpx.Response(200, content=iter([b'{"choices":[]}']))
+
+    # The spool drain may take its 20 s; a provider that never answers may not.
+    registry = RelayRegistry(
+        root,
+        api_key="host-secret",
+        max_registrations=2,
+        limits=CaptureLimits(4, 8, 8192, 8192, 8192, 8192, 8192),
+        drain_timeout=20,
+        transport=httpx.MockTransport(upstream),
+    )
+    step_uid = str(uuid.uuid4())
+    path = _register(registry, step_uid, "box")
+
+    def call():
+        with (
+            suppress(httpx.HTTPError),
+            httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), timeout=30) as client,
+        ):
+            client.post("http://localhost/api/v1/chat/completions", json={"messages": []})
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    try:
+        assert entered.wait(5)
+        started = time.monotonic()
+        result = registry.deregister(step_uid=step_uid, sandbox="box")
+        waited = time.monotonic() - started
+        assert not result.drained
+        assert waited < 3 * registry_module.INFLIGHT_SECONDS
+    finally:
+        release.set()
+        caller.join(10)
+    registry.close()
+
+
+def test_writing_the_spool_gets_the_drain_timeout_left_after_calls_end(tmp_path, monkeypatch):
+    """Local work is not held to the in-flight share: a slow write still drains whole."""
+    from seceng_common.relay import registry as registry_module
+    from seceng_common.relay.spool import RelaySpool
+
+    root = tmp_path / "steps"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(registry_module, "INFLIGHT_SECONDS", 0.2)
+    original = RelaySpool.append
+
+    def slow(self, record, *, sync=True):
+        time.sleep(0.6)
+        return original(self, record, sync=sync)
+
+    monkeypatch.setattr(RelaySpool, "append", slow)
+    registry = RelayRegistry(
+        root,
+        api_key="host-secret",
+        max_registrations=2,
+        limits=CaptureLimits(4, 8, 8192, 8192, 8192, 8192, 8192),
+        drain_timeout=10,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "application/json"}, content=iter([b'{"choices":[]}'])
+            )
+        ),
+    )
+    try:
+        step_uid = str(uuid.uuid4())
+        path = _register(registry, step_uid, "box")
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(path)), timeout=10) as client:
+            for _ in range(2):
+                response = client.post(
+                    "http://localhost/api/v1/chat/completions", json={"messages": []}
+                )
+                assert response.status_code == 200
+        result = registry.deregister(step_uid=step_uid, sandbox="box")
+        assert result.drained and result.spool_usable
+        assert (result.observed, result.dropped, result.spool_dropped) == (2, 0, 0)
+    finally:
+        registry.close()
+
+
 def test_spools_are_prefix_encoded_and_bounded_by_configuration(tmp_path):
     root = tmp_path / "steps"
     root.mkdir(mode=0o700)

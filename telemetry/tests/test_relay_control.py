@@ -11,7 +11,7 @@ import uuid
 import httpx
 import pytest
 
-from seceng_common.relay.client import RelayClient, RelayClientError
+from seceng_common.relay.client import RelayClient, RelayClientError, RelayRegistration
 from seceng_common.relay.control import ControlError, ControlServer
 from seceng_common.relay.http import HostBudget
 from seceng_common.relay.registry import CaptureLimits, RelayRegistry
@@ -90,7 +90,7 @@ def _register(path, step_uid, sandbox="candidate", conversation="candidate"):
 def _fake_send(answer):
     """Stand in for the control socket; a held request gets a real, idle lease."""
 
-    def send(value, *, hold):
+    def send(value, *, hold, timeout=None):
         response = answer(value)
         if not hold:
             return response, None
@@ -298,6 +298,53 @@ def test_client_registers_and_drains_without_exposing_its_capability(tmp_path):
         service.close()
     with pytest.raises(RelayClientError):
         client.check_ready()
+
+
+def test_deregistration_waits_its_own_timeout_for_the_relay_to_drain(tmp_path):
+    import threading
+
+    path = tmp_path / "relay.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(path))
+    server.listen()
+    reply = {
+        "ok": True,
+        "observed": 1,
+        "dropped": 0,
+        "spool_dropped": 0,
+        "drained": True,
+        "spool_usable": True,
+        "sink_rejections": 0,
+    }
+
+    def serve():
+        # A relay that takes 1.5 s to answer, as one draining a spool does.
+        with contextlib.suppress(OSError):
+            while True:
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(4096)
+                    time.sleep(1.5)
+                    with contextlib.suppress(OSError):
+                        connection.sendall(json.dumps(reply).encode() + b"\n")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        registration = RelayRegistration(tmp_path / "box.sock", "c" * 43, None)
+        quick = RelayClient(path, timeout=0.5)
+        with pytest.raises(RelayClientError, match="failed"):
+            quick.deregister(registration)
+        patient = RelayClient(path, timeout=0.5, deregister_timeout=3)
+        assert patient.deregister(registration).drained
+        # Every other request keeps the short timeout.
+        with pytest.raises(RelayClientError, match="failed"):
+            patient.check_ready()
+        for timeout in (0, float("nan"), 301):
+            with pytest.raises(ValueError):
+                RelayClient(path, timeout=1, deregister_timeout=timeout)
+    finally:
+        server.close()
 
 
 def test_readiness_rejects_missing_capture_capabilities(tmp_path, monkeypatch):
