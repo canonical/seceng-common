@@ -6,10 +6,13 @@
 
 A deployment is a tree the caller owns: ``<install_root>/venvs`` holds one
 virtualenv per release tag and ``<install_root>/current`` is a symlink to the
-one in service. Neither directory is ever created here, because their ownership
-and permissions belong to the charm that laid the tree out. Release artifacts
-are acquired by charmlibs.seceng.github and the unit that runs a deployed
-workload is managed by charmlibs.seceng.systemd.
+one in service. A worker runs from its release's own virtualenv
+(:meth:`Wheelhouse.interpreter`), never through ``current``, and its unit
+records the release it starts (:meth:`Wheelhouse.prestart_command`). Neither
+directory is ever created here, because their ownership and permissions belong
+to the charm that laid the tree out. Release artifacts are acquired by
+charmlibs.seceng.github and the unit that runs a deployed workload is managed
+by charmlibs.seceng.systemd.
 
 Every virtualenv is built at the path it will be served from and is linked into
 service only once it has been proven to import the workload, so a failed build
@@ -48,6 +51,12 @@ _VERSION_PATTERN = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]*\Z')
 _VENVS_DIR_NAME = 'venvs'
 _CURRENT_LINK_NAME = 'current'
 _REQUIREMENT_STAMP_NAME = '.wheelhouse-requirement'
+#: Under the install root: the version the recording service still runs from. A
+#: relay restart can be held for a long time, across worker upgrades (relay.py).
+RELAY_VERSION_FILE = '.relay-version'
+#: Under the install root: a link to the virtualenv the worker last started from.
+#: A worker draining for a restart still runs it after 'current' has moved on.
+_STARTED_LINK_NAME = '.worker-started'
 _SYSTEM_PYTHON = '/usr/bin/python3'
 # Bound for every local subprocess (virtualenv creation, pip, the import
 # self-check); without it a hung child blocks the hook until Juju kills the
@@ -204,6 +213,7 @@ class Wheelhouse:
         self.import_name = import_name
         self.venvs_dir = install_root / _VENVS_DIR_NAME
         self.current_link = install_root / _CURRENT_LINK_NAME
+        self.started_link = install_root / _STARTED_LINK_NAME
 
     def get_active_version(self) -> str | None:
         """Return the version 'current' names, or None if it names nothing.
@@ -217,6 +227,36 @@ class Wheelhouse:
         except OSError:
             return None
         return pathlib.PurePosixPath(target).name
+
+    def get_started_version(self) -> str | None:
+        """Return the version the worker last started from, or None if none is recorded."""
+        try:
+            target = pathlib.PurePosixPath(os.readlink(self.started_link))
+        except OSError:
+            return None
+        valid = target.parent == pathlib.PurePosixPath(_VENVS_DIR_NAME) and _VERSION_PATTERN.fullmatch(target.name)
+        return target.name if valid else None
+
+    def interpreter(self, version: str) -> pathlib.Path:
+        """Return the interpreter a worker unit's ExecStart runs version with.
+
+        It is the version's own, so a worker keeps running its release's
+        files after 'current' moves on: through 'current', a draining worker
+        would import the next release's modules. Raises ValueError for a
+        malformed version.
+        """
+        return self.venvs_dir / Version(version) / 'bin' / 'python'
+
+    def prestart_command(self, version: str) -> str:
+        """Return the worker unit's ``ExecStartPre=`` that records version as the one starting.
+
+        The unit should run it with systemd's ``-`` prefix: a start never fails
+        for it. :meth:`prune` keeps the version it records while 'current'
+        names another, so the virtualenv a draining worker runs from is never
+        deleted under it. Raises ValueError for a malformed version.
+        """
+        version = Version(version)
+        return f'/usr/bin/ln -sfn {_VENVS_DIR_NAME}/{version} {self.started_link}'
 
     def is_active_version(self, version: str, requirement: str) -> bool:
         """Return whether version is in service and can still run the workload.
@@ -302,8 +342,11 @@ class Wheelhouse:
         """Put version into service by pointing 'current' at its virtualenv.
 
         Whatever 'current' was -- a link to another version, or a stray regular
-        file -- is replaced atomically. The workload keeps running from the
-        files it has already opened until the caller restarts it.
+        file -- is replaced atomically. A process started through 'current'
+        would import the new version's modules from then on, so a worker is
+        started from its version's own :meth:`interpreter`: it then runs its
+        release until the caller restarts it, and :meth:`prune` keeps that
+        release meanwhile.
 
         Raises ValueError for a malformed version, and WorkloadError if the
         version is not installed or the link cannot be replaced.
@@ -318,14 +361,24 @@ class Wheelhouse:
         except OSError as err:
             raise WorkloadError(f'failed to point {self.current_link} at {version}: {err}') from err
 
+    def _relay_version(self) -> str | None:
+        try:
+            name = (self.install_root / RELAY_VERSION_FILE).read_text().strip()
+        except (FileNotFoundError, UnicodeDecodeError):
+            return None
+        return name if _VERSION_PATTERN.fullmatch(name) else None
+
     def prune(self, keep: int = 2) -> list[str]:
         """Delete all but the newest virtualenvs, returning the versions removed.
 
         Retains the version in service and, up to keep directories in total,
         the most recently built of the rest, because a rollback needs the
         previous one. The version 'current' names is retained whether or not it
-        is among the newest, so pruning cannot delete the deployment the
-        workload is running from.
+        is among the newest. Beyond keep, so are the version the worker last
+        started from (:meth:`prestart_command`), which a worker still draining
+        runs from even right after :meth:`activate`, and the version the
+        recording service still runs from while its restart is held: pruning
+        never deletes a deployment in use.
 
         Raises ValueError if keep is less than one, and WorkloadError if the
         venvs directory cannot be read or an entry cannot be deleted.
@@ -353,6 +406,12 @@ class Wheelhouse:
                     if len(retained) >= keep:
                         break
                     retained.add(version)
+                started = self.get_started_version()
+                if started is not None and started in versions:
+                    retained.add(started)
+                relay = self._relay_version()
+                if relay in versions:
+                    retained.add(relay)
                 removed = [version for version in versions if version not in retained]
                 for version in removed:
                     shutil.rmtree(version, dir_fd=venvs_fd)

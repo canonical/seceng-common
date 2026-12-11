@@ -125,9 +125,38 @@ def test_unreadable_secret_warning_names_the_option(
     caplog.set_level(logging.WARNING)
     context.run(context.on.config_changed(), _state(context, secret))
 
-    assert any("'source-credentials'" in record.message for record in caplog.records), (
-        'the warning must name the configuration option'
+    [warning] = [record for record in caplog.records if record.msg == "Configured secret '%s' cannot be read: %s"]
+    assert warning.getMessage() == "Configured secret 'source-credentials' cannot be read: ERROR permission denied", (
+        "the warning must name the configuration option and give Juju's reason"
     )
+    assert warning.exc_info is None
+    assert 'unused' not in caplog.text, 'the secret content must never be logged'
+
+
+def test_template_lines_name_the_file_and_the_missing_input(
+    context: testing.Context[SecretTemplateCharm],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = testing.Secret({'token': 'readable-secret'})
+    _attach_template(
+        monkeypatch,
+        tmp_path,
+        silentfail=True,
+        expression="TOKEN={secret['source-credentials']['token']}\n",
+    )
+    name = str(tmp_path / 'directory!mode=700,uid' / 'rendered')
+
+    caplog.set_level(logging.DEBUG)
+    context.run(context.on.config_changed(), _state(context, secret))
+    assert f"Created templated file '{name}'" in caplog.messages
+
+    caplog.clear()
+    _attach_template(monkeypatch, tmp_path, silentfail=True, expression="VALUE={secret['missing']}\n")
+    context.run(context.on.config_changed(), _state(context))
+    assert f"Skipping file '{name}' with missing template input: 'missing'" in caplog.messages
+    assert 'readable-secret' not in caplog.text, 'the secret content must never be logged'
 
 
 def test_unreadable_secret_without_silentfail_still_raises_template_error(

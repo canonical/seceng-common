@@ -14,6 +14,7 @@ distribution and a host missing it is not one to guess ownership on.
 from __future__ import annotations
 
 __all__ = [
+    'ServiceState',
     'SystemDError',
     'SystemDService',
 ]
@@ -36,10 +37,48 @@ _NAME_PATTERN = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9:_.@-]*\Z')
 # Bound for every systemctl call; without it a unit whose start job hangs would
 # block the hook until Juju kills the whole dispatch.
 _TIMEOUT_SECONDS = 300
+_ACTIVE_STATES = frozenset({'active', 'reloading', 'inactive', 'failed', 'activating', 'deactivating', 'maintenance'})
+_INVOCATION = re.compile(r'\A(?:[0-9a-f]{32})?\Z')
+
+
+class ServiceState(typing.NamedTuple):
+    """systemd's ActiveState for a unit, and the InvocationID of its latest start ('' if none)."""
+
+    active: str
+    invocation: str
 
 
 class SystemDError(Exception):
     """Base error for systemd operations, safe for Juju status messages."""
+
+
+def systemctl(
+    *arguments: str, check: bool = True, timeout: int = _TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess[bytes]:
+    """Run one bounded systemctl command in a clean environment and retain its output.
+
+    Every systemctl call of this library goes through here. Raises SystemDError
+    if systemctl cannot be executed or outlives its timeout, and, unless check
+    is unset, if it exits non-zero.
+    """
+    command = ' '.join(arguments)
+    try:
+        result = subprocess.run(
+            [_SYSTEMCTL, *arguments],
+            check=False,
+            capture_output=True,
+            env=utils.clean_env(),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise SystemDError(f'systemctl {command} did not finish within {timeout} seconds') from err
+    except OSError as err:
+        raise SystemDError(f'failed to run systemctl {command}: {err}') from err
+    if check and result.returncode != 0:
+        raise SystemDError(
+            f'systemctl {command} failed with exit status {result.returncode}{utils.stderr_detail(result.stderr)}'
+        )
+    return result
 
 
 class SystemDService:
@@ -65,6 +104,20 @@ class SystemDService:
         """
         return self._systemctl('is-active', '--quiet', self.name, check=False) == 0
 
+    def restart_count(self) -> int:
+        """Return systemd's NRestarts for this unit, or raise if it cannot be read."""
+        result = self._run_systemctl('show', '--property=LoadState,NRestarts', self.name, timeout=2)
+        try:
+            fields = dict(line.split('=', 1) for line in result.stdout.decode('ascii').splitlines())
+            if fields.get('LoadState') != 'loaded':
+                raise ValueError('service is not loaded')
+            value = fields['NRestarts']
+        except (UnicodeDecodeError, ValueError, KeyError) as err:
+            raise SystemDError(f'systemctl returned an invalid restart count for {self.name}') from err
+        if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 0xFFFFFFFF:
+            raise SystemDError(f'systemctl returned an invalid restart count for {self.name}')
+        return int(value)
+
     def enable(self) -> None:
         """Enable the unit so systemd starts it at boot. Raises SystemDError."""
         self._systemctl('enable', self.name)
@@ -72,6 +125,31 @@ class SystemDService:
     def restart(self) -> None:
         """Restart the unit, starting it if it is not running. Raises SystemDError."""
         self._systemctl('restart', self.name)
+
+    def queue_restart(self) -> None:
+        """Ask systemd to restart the unit, and return without waiting for it.
+
+        systemd stops a running unit first, waiting as long as its
+        TimeoutStopSec allows, so a worker draining for hours holds no hook.
+        A request while a restart is pending joins it. Raises SystemDError.
+        """
+        self._systemctl('restart', '--no-block', self.name)
+
+    def queue_stop(self) -> None:
+        """Ask systemd to stop the unit, and return without waiting for it. Raises SystemDError."""
+        self._systemctl('stop', '--no-block', self.name)
+
+    def state(self) -> ServiceState:
+        """Return the unit's ActiveState and latest InvocationID, or raise SystemDError."""
+        result = self._run_systemctl('show', '--property=ActiveState,InvocationID', self.name, timeout=2)
+        try:
+            fields = dict(line.split('=', 1) for line in result.stdout.decode('ascii').splitlines())
+            state = ServiceState(fields['ActiveState'], fields['InvocationID'])
+        except (UnicodeDecodeError, ValueError, KeyError) as err:
+            raise SystemDError(f'systemctl returned an invalid state for {self.name}') from err
+        if state.active not in _ACTIVE_STATES or not _INVOCATION.match(state.invocation):
+            raise SystemDError(f'systemctl returned an invalid state for {self.name}')
+        return state
 
     def daemon_reload(self) -> None:
         """Make systemd re-read every unit definition from disk.
@@ -104,21 +182,10 @@ class SystemDService:
         Raises SystemDError if systemctl cannot be executed or outlives its
         timeout, and, unless check is unset, if it exits non-zero.
         """
-        command = ' '.join(arguments)
-        try:
-            result = subprocess.run(
-                [_SYSTEMCTL, *arguments],
-                check=False,
-                capture_output=True,
-                env=utils.clean_env(),
-                timeout=_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired as err:
-            raise SystemDError(f'systemctl {command} did not finish within {_TIMEOUT_SECONDS} seconds') from err
-        except OSError as err:
-            raise SystemDError(f'failed to run systemctl {command}: {err}') from err
-        if check and result.returncode != 0:
-            raise SystemDError(
-                f'systemctl {command} failed with exit status {result.returncode}{utils.stderr_detail(result.stderr)}'
-            )
-        return result.returncode
+        return self._run_systemctl(*arguments, check=check).returncode
+
+    def _run_systemctl(
+        self, *arguments: str, check: bool = True, timeout: int = _TIMEOUT_SECONDS
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Run a bounded systemctl command and retain its output."""
+        return systemctl(*arguments, check=check, timeout=timeout)
