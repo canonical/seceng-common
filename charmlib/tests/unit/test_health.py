@@ -196,3 +196,54 @@ def test_the_activities_a_draining_worker_runs_are_read_from_a_current_file(tmp_
         assert activities_in_flight(path, max_age=age, now=NOW) is None
     path.write_text('{')
     assert activities_in_flight(path, max_age=age, now=NOW) is None
+
+
+def _versioned(
+    path: pathlib.Path, version: str | None = 'v0.1.0-rc16', progress: datetime.timedelta | None = None
+) -> ops.StatusBase:
+    return status_from_health_file(
+        path, now=NOW, max_age=datetime.timedelta(minutes=3), progress_max_age=progress, worker_version=version
+    )
+
+
+def test_the_worker_version_leads_every_status(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report()))
+    assert _versioned(path) == ops.ActiveStatus('worker v0.1.0-rc16: preflight is ready')
+    path.write_text(json.dumps(_report(dependencies={'s3': False, 'temporal': True}, preflight_ok=False)))
+    assert _versioned(path) == ops.BlockedStatus('worker v0.1.0-rc16: dependencies are not ready (s3)')
+    path.write_text(json.dumps(_report(updated_at=(NOW - datetime.timedelta(hours=1)).isoformat())))
+    assert _versioned(path) == ops.WaitingStatus('worker v0.1.0-rc16: health is stale')
+    path.write_text('{')
+    assert _versioned(path) == ops.WaitingStatus('worker v0.1.0-rc16: health is unavailable')
+    progress = datetime.timedelta(minutes=10)
+    path.write_text(json.dumps(_report()))
+    assert _versioned(path, progress=progress) == ops.WaitingStatus('worker v0.1.0-rc16: has not reported its queues')
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()})))
+    assert _versioned(path, progress=progress) == ops.ActiveStatus('worker v0.1.0-rc16: preflight is ready')
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={}, unchecked_polls=['queue'])))
+    assert _versioned(path, progress=progress) == ops.ActiveStatus(
+        'worker v0.1.0-rc16: preflight is ready; queue poll unchecked: DescribeTaskQueue denied'
+    )
+
+
+@pytest.mark.parametrize('version', [None, '', ' v1', 'v1\nblocked', 'v' * 65])
+def test_a_missing_or_odd_version_is_left_out(tmp_path: pathlib.Path, version: str | None) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report()))
+    assert _versioned(path, version) == ops.ActiveStatus('worker preflight is ready')
+
+
+def test_a_blocked_unit_names_its_failed_checks_and_nothing_else(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(dependencies={'vmp_api': False, 's3': False, 'temporal': True})))
+    assert _status(path) == ops.BlockedStatus('worker dependencies are not ready (s3, vmp_api)')
+    # A preflight failure with every listed check passing names none.
+    path.write_text(json.dumps(_report(preflight_ok=False)))
+    assert _status(path) == ops.BlockedStatus('worker dependencies are not ready')
+    failed = dict.fromkeys(('a', 'b', 'c', 'd', 'e', 'f'), False)
+    path.write_text(json.dumps(_report(dependencies={**failed, 'https://user:pass@host': False})))
+    status = _status(path)
+    assert status == ops.BlockedStatus('worker dependencies are not ready (a, b, c, d, +3 more)')
+    path.write_text(json.dumps(_report(dependencies={'https://user:pass@host': False, 'S3 Bucket': False})))
+    assert _status(path) == ops.BlockedStatus('worker dependencies are not ready (other)')
