@@ -44,6 +44,7 @@ def write_health_file(
     unchecked_polls: list[str] | None = None,
     update_interval_seconds: int | None = None,
     in_flight: int | None = None,
+    activity_slots: int | None = None,
 ) -> bool:
     """Publish a content-free snapshot; failure never propagates to the worker.
 
@@ -55,6 +56,8 @@ def write_health_file(
     ``update_interval_seconds`` tells the charm how often to expect a write: it
     reads the file as stale after three intervals. ``in_flight`` counts the
     activities running now, which a charm shows while the worker drains.
+    ``activity_slots`` is how many activities the worker runs at once: with
+    every slot in use it does not poll, and the charm reads it as busy.
     """
     try:
         _write_health_file(
@@ -68,6 +71,7 @@ def write_health_file(
             unchecked_polls=unchecked_polls,
             update_interval_seconds=update_interval_seconds,
             in_flight=in_flight,
+            activity_slots=activity_slots,
         )
         return True
     except Exception:
@@ -86,6 +90,7 @@ def _write_health_file(
     unchecked_polls: list[str] | None,
     update_interval_seconds: int | None = None,
     in_flight: int | None = None,
+    activity_slots: int | None = None,
 ) -> None:
     temp_path: str | None = None
     try:
@@ -142,6 +147,10 @@ def _write_health_file(
             if type(in_flight) is not int or not 0 <= in_flight <= 2**31 - 1:
                 raise ValueError("invalid in-flight count")
             report["in_flight"] = in_flight
+        if activity_slots is not None:
+            if type(activity_slots) is not int or not 1 <= activity_slots <= 2**31 - 1:
+                raise ValueError("invalid activity slots")
+            report["activity_slots"] = activity_slots
         if update_interval_seconds is not None:
             if (
                 type(update_interval_seconds) is not int
@@ -214,6 +223,7 @@ class LocalHealthReporter:
                 unchecked_polls=report.get(UNCHECKED_POLLS),
                 update_interval_seconds=min(86400, math.ceil(self._interval)),
                 in_flight=report.get("in_flight"),
+                activity_slots=report.get("activity_slots"),
             )
         except Exception as exc:
             if not self._failing:

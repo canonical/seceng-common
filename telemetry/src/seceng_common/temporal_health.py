@@ -72,6 +72,7 @@ class ActivityTracker(Interceptor):
         self._step_activity_types = step_activity_types
         self._lock = threading.Lock()
         self._in_flight = 0
+        self._activity_slots: int | None = None
         self._last_error_class: str | None = None
         self._last_step_outcome: str | None = None
         self._last_polls: dict[str, datetime] = {}
@@ -94,6 +95,17 @@ class ActivityTracker(Interceptor):
                 self._last_error_class = error_class
             if outcome is not None:
                 self._last_step_outcome = outcome
+
+    def set_activity_slots(self, slots: int) -> None:
+        """Record how many activities the worker runs at once (its ``max_concurrent_activities``).
+
+        The health file carries it, so a charm reads a worker with every slot in use,
+        which does not poll, as busy rather than stalled. The heartbeat leaves it out.
+        """
+        if type(slots) is not int or not 1 <= slots <= 2**31 - 1:
+            raise ValueError("invalid activity slots")
+        with self._lock:
+            self._activity_slots = slots
 
     def _is_step(self) -> bool:
         if self._step_activity_types is None:
@@ -155,7 +167,7 @@ class ActivityTracker(Interceptor):
             return retry is None or self._clock() >= retry[0]
 
     def snapshot(self) -> dict[str, Any]:
-        """Return only content-free fields accepted by the VMP API."""
+        """Return only content-free fields: VMP's, and the health file's slot count."""
         with self._lock:
             result: dict[str, Any] = {
                 "in_flight": self._in_flight,
@@ -170,6 +182,9 @@ class ActivityTracker(Interceptor):
             if self._unchecked_polls:
                 # Left out once every queue's polls can be read: VMP then clears it.
                 result[UNCHECKED_POLLS] = sorted(self._unchecked_polls)
+            if self._activity_slots is not None:
+                # For the health file only: heartbeat_body does not send it.
+                result["activity_slots"] = self._activity_slots
             return result
 
 

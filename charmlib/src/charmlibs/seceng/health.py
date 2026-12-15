@@ -19,9 +19,9 @@ import ops
 _MAX_HEALTH_BYTES = 16384
 
 
-_UNCHECKED_POLL = 'preflight is ready; queue poll unchecked: DescribeTaskQueue denied'
+_UNCHECKED_NOTE = 'queue poll unchecked: DescribeTaskQueue denied'
 #: Active without a queue's poll check: Temporal refused to show the worker its pollers.
-UNCHECKED_POLL_STATUS = f'worker {_UNCHECKED_POLL}'
+UNCHECKED_POLL_STATUS = f'worker preflight is ready; {_UNCHECKED_NOTE}'
 
 #: A worker version as charms configure it (``v0.1.0-rc16``); anything else is left out.
 _VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}')
@@ -150,6 +150,29 @@ def _queue_names(report: dict[str, object], key: str) -> list[str]:
     return value
 
 
+def _busy(report: dict[str, object]) -> str | None:
+    """How a worker with every activity slot in use says so; None when it has a free one.
+
+    A Temporal worker polls only for a free slot, so a full one stops polling while it
+    works. Without ``activity_slots`` in the file, any running activity counts as full.
+    """
+    in_flight = report.get('in_flight')
+    slots = report.get('activity_slots')
+    if in_flight is None:
+        return None
+    if type(in_flight) is not int or not 0 <= in_flight <= 2**31 - 1:
+        raise ValueError('invalid in-flight count')
+    if slots is not None and (type(slots) is not int or not 1 <= slots <= 2**31 - 1):
+        raise ValueError('invalid activity slots')
+    if slots is None:
+        if in_flight <= 0:
+            return None
+        return f'busy with {in_flight} ' + ('activity' if in_flight == 1 else 'activities')
+    if in_flight < slots:
+        return None
+    return f'busy: {in_flight} of {slots} activity slot{"" if slots == 1 else "s"} in use'
+
+
 def _progress_status(
     report: dict[str, object],
     current: datetime.datetime,
@@ -160,6 +183,8 @@ def _progress_status(
 
     The worker's own ``task_queues`` lists what it serves: a queue that never
     polled has no entry in ``last_polls`` at all, so the polls alone cannot say.
+    A worker with every activity slot in use (:func:`_busy`) is active without
+    a recent poll, and says it is busy.
     """
     if 'task_queues' not in report:
         return ops.WaitingStatus(_worker(version, 'has not reported its queues'))
@@ -170,16 +195,31 @@ def _progress_status(
         raise ValueError('invalid polls')
     if not queues:
         return ops.WaitingStatus(_worker(version, 'has not polled its queues'))
+    busy = _busy(report)
+    excused = False
     for queue in queues:
         if queue in exempt:
             continue
         timestamp = polls.get(queue)
         if not isinstance(timestamp, str):
+            if busy is not None:
+                excused = True
+                continue
             return ops.WaitingStatus(_worker(version, 'has not polled its queues'))
         polled = datetime.datetime.fromisoformat(timestamp)
         if polled.tzinfo is None or polled.utcoffset() is None:
             raise ValueError('naive poll timestamp')
         poll_age = current - polled
-        if poll_age < datetime.timedelta(seconds=-30) or poll_age > progress_max_age:
+        if poll_age < datetime.timedelta(seconds=-30):
             return ops.WaitingStatus(_worker(version, 'has not polled its queues recently'))
-    return ops.ActiveStatus(_worker(version, _UNCHECKED_POLL if exempt else 'preflight is ready'))
+        if poll_age > progress_max_age:
+            if busy is not None:
+                excused = True
+                continue
+            return ops.WaitingStatus(_worker(version, 'has not polled its queues recently'))
+    notes = ['preflight is ready']
+    if exempt:
+        notes.append(_UNCHECKED_NOTE)
+    if excused and busy is not None:
+        notes.append(busy)
+    return ops.ActiveStatus(_worker(version, '; '.join(notes)))
