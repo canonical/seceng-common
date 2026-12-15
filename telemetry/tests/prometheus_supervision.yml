@@ -1,0 +1,36 @@
+rule_files:
+  - ../cos/supervision/alerts/supervision.rules
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'vmp_relay_up{worker="selected",juju_unit="unit/0"}'
+        values: '1 0+0x5 1'
+      - series: 'vmp_worker_restarts_total{worker="selected",juju_unit="unit/0"}'
+        values: '0+0x55 1 2 3 3 4'
+      - series: 'vmp_worker_restarts_total{worker="quiet",juju_unit="unit/1"}'
+        values: '10+0x55 0 1 2 3 3'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: VmpRelayDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: VmpRelayDown
+        exp_alerts:
+          - exp_labels: {worker: selected, juju_unit: unit/0, severity: critical}
+            exp_annotations:
+              summary: The configured relay for selected is down
+              description: The unit supervisor has been unable to reach the relay for five minutes.
+      - eval_time: 7m
+        alertname: VmpRelayDown
+        exp_alerts: []
+      - eval_time: 59m
+        alertname: VmpWorkerFlapping
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: VmpWorkerFlapping
+        exp_alerts:
+          - exp_labels: {worker: selected, juju_unit: unit/0, severity: warning}
+            exp_annotations:
+              summary: The supervised selected worker is restarting repeatedly
+              description: Systemd reports more than three automatic restarts in one hour.

@@ -74,6 +74,8 @@ def test_service_rejects_a_name_that_is_not_a_single_unit(invalid: str) -> None:
     [
         ('enable', ['/usr/bin/systemctl', 'enable', _NAME]),
         ('restart', ['/usr/bin/systemctl', 'restart', _NAME]),
+        ('queue_restart', ['/usr/bin/systemctl', 'restart', '--no-block', _NAME]),
+        ('queue_stop', ['/usr/bin/systemctl', 'stop', '--no-block', _NAME]),
         ('daemon_reload', ['/usr/bin/systemctl', 'daemon-reload']),
     ],
 )
@@ -91,6 +93,29 @@ def test_is_active_reports_what_systemd_says(fake_subprocess: FakeSubprocess, re
 
     assert SystemDService(_NAME).is_active() is active
     assert [call.argv for call in recorded] == [['/usr/bin/systemctl', 'is-active', '--quiet', _NAME]]
+
+
+def test_restart_count_reads_systemd_property(fake_subprocess: FakeSubprocess) -> None:
+    recorded = fake_subprocess(lambda _argv: 0, stdout=b'NRestarts=12\nLoadState=loaded\n')
+
+    assert SystemDService(_NAME).restart_count() == 12
+    assert [call.argv for call in recorded] == [['/usr/bin/systemctl', 'show', '--property=LoadState,NRestarts', _NAME]]
+    assert recorded[0].timeout == 2
+
+
+@pytest.mark.parametrize('output', [b'', b'-1\n', b'unknown\n', b'1.5\n', b'\xff', b'4294967296\n', b'9' * 5000])
+def test_restart_count_rejects_invalid_systemd_output(fake_subprocess: FakeSubprocess, output: bytes) -> None:
+    fake_subprocess(lambda _argv: 0, stdout=b'LoadState=loaded\nNRestarts=' + output)
+
+    with pytest.raises(SystemDError, match='invalid restart count'):
+        SystemDService(_NAME).restart_count()
+
+
+def test_restart_count_reports_systemctl_failure(fake_subprocess: FakeSubprocess) -> None:
+    fake_subprocess(lambda _argv: 1, stderr=b'Unit not found\n')
+
+    with pytest.raises(SystemDError, match='failed with exit status 1'):
+        SystemDService(_NAME).restart_count()
 
 
 def test_systemctl_is_bounded_and_free_of_the_charm_virtualenv(
@@ -219,3 +244,38 @@ def test_open_service_definition_reports_a_failed_reload(
 
     # The definition itself landed; only systemd's view of it is stale.
     assert (unit_dir / f'{_NAME}.service').read_text(encoding='utf-8') == _DEFINITION
+
+
+def test_state_reads_the_active_state_and_the_latest_invocation(fake_subprocess: FakeSubprocess) -> None:
+    invocation = '0123456789abcdef0123456789abcdef'
+    output = f'ActiveState=deactivating\nInvocationID={invocation}\n'.encode()
+    recorded = fake_subprocess(lambda _argv: 0, stdout=output)
+
+    assert SystemDService(_NAME).state() == ('deactivating', invocation)
+    assert [call.argv for call in recorded] == [
+        ['/usr/bin/systemctl', 'show', '--property=ActiveState,InvocationID', _NAME]
+    ]
+    assert recorded[0].timeout == 2
+
+
+@pytest.mark.parametrize(
+    'output',
+    [
+        b'',
+        b'ActiveState=active\n',
+        b'ActiveState=sideways\nInvocationID=\n',
+        b'ActiveState=active\nInvocationID=not-hex\n',
+        b'ActiveState=active\nInvocationID=\xff\n',
+    ],
+)
+def test_state_rejects_invalid_systemd_output(fake_subprocess: FakeSubprocess, output: bytes) -> None:
+    fake_subprocess(lambda _argv: 0, stdout=output)
+
+    with pytest.raises(SystemDError, match='invalid state'):
+        SystemDService(_NAME).state()
+
+
+def test_a_unit_that_never_ran_has_no_invocation(fake_subprocess: FakeSubprocess) -> None:
+    fake_subprocess(lambda _argv: 0, stdout=b'ActiveState=inactive\nInvocationID=\n')
+
+    assert SystemDService(_NAME).state() == ('inactive', '')

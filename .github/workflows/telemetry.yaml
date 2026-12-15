@@ -1,0 +1,80 @@
+name: Telemetry
+
+on:
+  pull_request:
+    paths:
+      - "telemetry/**"
+      - "charmlib/**"
+      - ".github/workflows/telemetry.yaml"
+  push:
+    branches: [main]
+    paths:
+      - "telemetry/**"
+      - "charmlib/**"
+      - ".github/workflows/telemetry.yaml"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    defaults:
+      run:
+        working-directory: telemetry
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff check --select G .
+      - run: uv run --frozen ruff check --select G ../charmlib/src/charmlibs/seceng
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen mypy --strict src
+      # The Temporal integration tests run a local dev server; in CI they fail, not skip, without it.
+      - name: Install the Temporal CLI
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/temporal.tar.gz" \
+            https://github.com/temporalio/cli/releases/download/v1.10.2/temporal_cli_1.10.2_linux_amd64.tar.gz
+          echo "83393382bc386e64e6b18fd62e2f145662e38a130b075c9c71c4ff65eacf7894  $RUNNER_TEMP/temporal.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/temporal.tar.gz" -C "$RUNNER_TEMP" temporal
+          echo "SECENG_TEMPORAL_CLI=$RUNNER_TEMP/temporal" >> "$GITHUB_ENV"
+      - run: uv run --frozen pytest
+      # The supervision alert rules are checked and run against their tests.
+      - name: Test the supervision alert rules
+        if: matrix.python == '3.12'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/prometheus.tar.gz" \
+            https://github.com/prometheus/prometheus/releases/download/v3.16.0/prometheus-3.16.0.linux-amd64.tar.gz
+          echo "68727009472a2c02e1ff7f062fd5b3e637285bffc8fc2d340c76fb449d6e0f34  $RUNNER_TEMP/prometheus.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/prometheus.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 \
+            prometheus-3.16.0.linux-amd64/promtool
+          "$RUNNER_TEMP/promtool" check rules cos/supervision/alerts/supervision.rules
+          cd tests && "$RUNNER_TEMP/promtool" test rules prometheus_supervision.yml
+      # The OpenTelemetry pin allows any 1.x: also test the newest one.
+      - name: Test against the newest OpenTelemetry 1.x
+        if: matrix.python == '3.12'
+        run: |
+          uv pip install --upgrade "opentelemetry-api<2" "opentelemetry-sdk<2" \
+            "opentelemetry-exporter-otlp-proto-common<2" "opentelemetry-proto<2"
+          uv run --no-sync pytest
+
+  # The charm library's own checks: lint, strict typing of src and tests, unit tests.
+  charmlib:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: charmlib
+    env:
+      UV_PYTHON: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The version comes from git history (setuptools_scm, root "..").
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uvx --with tox-uv tox -e lint,static,unit

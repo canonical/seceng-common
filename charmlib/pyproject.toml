@@ -75,7 +75,8 @@ lint.extend-ignore = [
     "D413",
     "I001",
 ]
-extend-exclude = ["__pycache__", "*.egg_info"]
+# tests/unit/lib holds a Juju library vendored verbatim for the tests, as a charm vendors it.
+extend-exclude = ["__pycache__", "*.egg_info", "tests/unit/lib"]
 lint.per-file-ignores = {"tests/*" = ["D100","D101","D102","D103","D104"]}
 format.quote-style = "preserve"
 
@@ -84,6 +85,9 @@ max-complexity = 20
 
 [tool.codespell]
 skip = "build,lib,venv,icon.svg,.tox,.git,.mypy_cache,.ruff_cache,.coverage"
+
+[tool.mypy]
+exclude = ["^tests/unit/lib/"]
 
 [tool.pyright]
 include = ["src/**.py"]

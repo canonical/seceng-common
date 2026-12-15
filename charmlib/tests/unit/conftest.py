@@ -30,7 +30,7 @@ class Call(typing.NamedTuple):
 class FakeSubprocess(typing.Protocol):
     """Installer for the ``subprocess.run`` stand-in, as returned by the fixture."""
 
-    def __call__(self, respond: Responder, *, stderr: bytes = b'') -> list[Call]: ...
+    def __call__(self, respond: Responder, *, stdout: bytes = b'', stderr: bytes = b'') -> list[Call]: ...
 
 
 @pytest.fixture
@@ -44,7 +44,7 @@ def fake_subprocess(monkeypatch: pytest.MonkeyPatch) -> FakeSubprocess:
     would have seen. The installer returns the list recording the invocations.
     """
 
-    def install(respond: Responder, *, stderr: bytes = b'') -> list[Call]:
+    def install(respond: Responder, *, stdout: bytes = b'', stderr: bytes = b'') -> list[Call]:
         recorded: list[Call] = []
 
         def fake_run(
@@ -60,7 +60,7 @@ def fake_subprocess(monkeypatch: pytest.MonkeyPatch) -> FakeSubprocess:
             outcome = respond(command)
             if isinstance(outcome, Exception):
                 raise outcome
-            return subprocess.CompletedProcess(command, returncode=outcome, stdout=b'', stderr=stderr)
+            return subprocess.CompletedProcess(command, returncode=outcome, stdout=stdout, stderr=stderr)
 
         monkeypatch.setattr(subprocess, 'run', fake_run)
         return recorded

@@ -1,0 +1,18 @@
+groups:
+  - name: process-supervision
+    rules:
+      - alert: VmpRelayDown
+        expr: vmp_relay_up == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: The configured relay for {{ $labels.worker }} is down
+          description: The unit supervisor has been unable to reach the relay for five minutes.
+      - alert: VmpWorkerFlapping
+        expr: floor(increase(vmp_worker_restarts_total[1h])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: The supervised {{ $labels.worker }} worker is restarting repeatedly
+          description: Systemd reports more than three automatic restarts in one hour.

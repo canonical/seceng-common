@@ -1,0 +1,198 @@
+# Copyright 2026 Canonical Ltd.
+#
+# SPDX-License-Identifier: LGPL-3.0-only
+
+import datetime
+import json
+import pathlib
+
+import ops
+import pytest
+
+from charmlibs.seceng.health import UNCHECKED_POLL_STATUS, activities_in_flight, status_from_health_file
+
+NOW = datetime.datetime(2026, 11, 18, 12, 0, tzinfo=datetime.UTC)
+
+
+def _report(**updates: object) -> dict[str, object]:
+    return {
+        'schema_version': 'vmp.worker-health.v1',
+        'updated_at': NOW.isoformat(),
+        'preflight_ok': True,
+        'dependencies': {'temporal': True, 'vmp_api': True},
+        **updates,
+    }
+
+
+def _status(path: pathlib.Path) -> ops.StatusBase:
+    return status_from_health_file(path, now=NOW, max_age=datetime.timedelta(minutes=3))
+
+
+def test_current_ready_and_failed_dependencies(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report()))
+    assert isinstance(_status(path), ops.ActiveStatus)
+    path.write_text(json.dumps(_report(dependencies={'temporal': False})))
+    assert isinstance(_status(path), ops.BlockedStatus)
+    path.write_text(json.dumps(_report(preflight_ok=False)))
+    assert isinstance(_status(path), ops.BlockedStatus)
+
+
+def test_unavailable_or_stale_health_does_not_claim_readiness(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    assert isinstance(_status(path), ops.WaitingStatus)
+    for updated in ('2026-11-18T11:56:59+00:00', '2026-11-18T12:00:31+00:00', '2026-11-18T12:00:00'):
+        path.write_text(json.dumps(_report(updated_at=updated)))
+        assert isinstance(_status(path), ops.WaitingStatus)
+
+
+@pytest.mark.parametrize(
+    'contents',
+    [
+        b'not json',
+        json.dumps(_report(preflight_ok='true')).encode(),
+        json.dumps(_report(dependencies={'temporal': 1})).encode(),
+        json.dumps(_report(schema_version='other')).encode(),
+        b'x' * 16385,
+    ],
+)
+def test_malformed_health_is_not_ready_and_does_not_leak_contents(tmp_path: pathlib.Path, contents: bytes) -> None:
+    path = tmp_path / 'health.json'
+    path.write_bytes(contents)
+    status = _status(path)
+    assert isinstance(status, ops.WaitingStatus)
+    assert status.message == 'worker health is unavailable'
+
+
+def test_health_file_symlink_is_not_followed(tmp_path: pathlib.Path) -> None:
+    target = tmp_path / 'target'
+    target.write_text(json.dumps(_report()))
+    link = tmp_path / 'link'
+    link.symlink_to(target)
+    assert isinstance(_status(link), ops.WaitingStatus)
+
+
+def test_optional_poll_progress_for_continuous_workers(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+
+    def status() -> ops.StatusBase:
+        return status_from_health_file(
+            path, now=NOW, max_age=datetime.timedelta(minutes=3), progress_max_age=datetime.timedelta(minutes=5)
+        )
+
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()})))
+    assert isinstance(status(), ops.ActiveStatus)
+    for polls in ({}, {'queue': None}, {'queue': '2026-11-18T11:54:59+00:00'}):
+        path.write_text(json.dumps(_report(task_queues=['queue'], last_polls=polls)))
+        assert isinstance(status(), ops.WaitingStatus)
+
+
+def _progress(path: pathlib.Path) -> ops.StatusBase:
+    return status_from_health_file(
+        path, now=NOW, max_age=datetime.timedelta(minutes=3), progress_max_age=datetime.timedelta(minutes=5)
+    )
+
+
+@pytest.mark.parametrize(
+    'polls',
+    [{}, {'queue': None}, {'queue': '2026-11-18T11:00:00+00:00'}],
+    ids=['never-polled', 'no-poller', 'stale-poll'],
+)
+def test_a_queue_whose_pollers_temporal_refused_to_show_is_active_and_says_so(
+    tmp_path: pathlib.Path, polls: dict[str, str | None]
+) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls=polls, unchecked_polls=['queue'])))
+    status = _progress(path)
+    assert status == ops.ActiveStatus(UNCHECKED_POLL_STATUS)
+    assert status.message == 'worker preflight is ready; queue poll unchecked: DescribeTaskQueue denied'
+
+
+def test_only_the_refused_queue_skips_its_poll_check(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    queues = ['queue', 'other']
+    path.write_text(json.dumps(_report(task_queues=queues, last_polls={'other': None}, unchecked_polls=['queue'])))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues')
+    path.write_text(
+        json.dumps(_report(task_queues=queues, last_polls={'other': NOW.isoformat()}, unchecked_polls=['queue']))
+    )
+    assert _progress(path) == ops.ActiveStatus(UNCHECKED_POLL_STATUS)
+    # Dependencies and preflight still decide first.
+    path.write_text(json.dumps(_report(unchecked_polls=['queue'], dependencies={'temporal': False})))
+    assert isinstance(_progress(path), ops.BlockedStatus)
+    # Without the progress check the field changes nothing.
+    path.write_text(json.dumps(_report(unchecked_polls=['queue'])))
+    assert _status(path) == ops.ActiveStatus('worker preflight is ready')
+
+
+@pytest.mark.parametrize('unchecked', ['queue', [1], ['q'] * 33, {'queue': True}])
+def test_a_malformed_unchecked_list_is_unavailable(tmp_path: pathlib.Path, unchecked: object) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(
+        json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()}, unchecked_polls=unchecked))
+    )
+    assert _progress(path) == ops.WaitingStatus('worker health is unavailable')
+
+
+@pytest.mark.parametrize(
+    ('queues', 'polls', 'unchecked'),
+    [
+        # Two queues served, one polled: the other never polled at all.
+        (['a', 'b'], {'a': NOW.isoformat()}, []),
+        # One queue unchecked, the other never polled.
+        (['a', 'b'], {}, ['a']),
+        # An unchecked queue the worker does not serve exempts nothing.
+        (['b'], {}, ['a']),
+        # A worker that serves no queue has polled nothing.
+        ([], {}, []),
+    ],
+    ids=['one-of-two-polled', 'unchecked-and-never-polled', 'unchecked-elsewhere', 'no-queues'],
+)
+def test_every_served_queue_must_poll_before_the_unit_is_active(
+    tmp_path: pathlib.Path, queues: list[str], polls: dict[str, str], unchecked: list[str]
+) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(task_queues=queues, last_polls=polls, unchecked_polls=unchecked)))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues')
+
+
+def test_a_worker_that_does_not_list_its_queues_is_not_taken_as_working(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(last_polls={'queue': NOW.isoformat()})))
+    assert _progress(path) == ops.WaitingStatus('worker has not reported its queues')
+    # Without the progress check, task_queues is not needed.
+    assert _status(path) == ops.ActiveStatus('worker preflight is ready')
+
+
+def test_staleness_follows_the_writers_own_interval(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    eight_minutes_ago = (NOW - datetime.timedelta(minutes=8)).isoformat()
+    path.write_text(json.dumps(_report(updated_at=eight_minutes_ago)))
+    assert _status(path) == ops.WaitingStatus('worker health is stale')
+    # A writer every 5 minutes is current for 15: the fallback 3 minutes no longer decides.
+    path.write_text(json.dumps(_report(updated_at=eight_minutes_ago, update_interval_seconds=300)))
+    assert isinstance(_status(path), ops.ActiveStatus)
+    path.write_text(json.dumps(_report(update_interval_seconds=10, updated_at=eight_minutes_ago)))
+    assert _status(path) == ops.WaitingStatus('worker health is stale')
+    for invalid in (0, -1, 86401, 1.5, '60', True):
+        path.write_text(json.dumps(_report(update_interval_seconds=invalid)))
+        assert _status(path) == ops.WaitingStatus('worker health is unavailable')
+
+
+def test_the_activities_a_draining_worker_runs_are_read_from_a_current_file(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    age = datetime.timedelta(minutes=3)
+    assert activities_in_flight(path, max_age=age, now=NOW) is None
+    path.write_text(json.dumps(_report(in_flight=2)))
+    assert activities_in_flight(path, max_age=age, now=NOW) == 2
+    for updates in (
+        {'in_flight': -1},
+        {'in_flight': True},
+        {},
+        {'in_flight': 2, 'updated_at': (NOW - 2 * age).isoformat()},
+        {'in_flight': 2, 'schema_version': 'other'},
+    ):
+        path.write_text(json.dumps(_report(**updates)))
+        assert activities_in_flight(path, max_age=age, now=NOW) is None
+    path.write_text('{')
+    assert activities_in_flight(path, max_age=age, now=NOW) is None

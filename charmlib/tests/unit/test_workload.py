@@ -10,8 +10,10 @@ import collections.abc
 import io
 import os
 import pathlib
+import shlex
 import stat
 import subprocess
+import sys
 import tarfile
 import typing
 
@@ -667,6 +669,86 @@ def test_prune_keeps_the_version_in_service_even_when_it_is_the_oldest(install_r
 
     assert Wheelhouse(install_root, _IMPORT_NAME).prune() == ['2.0.0', '3.0.0']
     assert sorted(path.name for path in (install_root / 'venvs').iterdir()) == ['1.0.0', '4.0.0']
+
+
+def test_prune_keeps_the_release_a_held_relay_still_runs_from(install_root: pathlib.Path) -> None:
+    """Two worker upgrades during a held relay restart must not delete the relay's tree."""
+    _make_versions(install_root / 'venvs', {'1.0.0': 100, '2.0.0': 200, '3.0.0': 300, '4.0.0': 400})
+    os.symlink('venvs/4.0.0', install_root / 'current')
+    (install_root / '.relay-version').write_text('1.0.0\n')
+
+    # The relay's release is kept beyond the two the worker keeps for itself.
+    assert Wheelhouse(install_root, _IMPORT_NAME).prune() == ['2.0.0']
+    assert sorted(path.name for path in (install_root / 'venvs').iterdir()) == ['1.0.0', '3.0.0', '4.0.0']
+    (install_root / '.relay-version').write_text('../escape\n')
+    assert Wheelhouse(install_root, _IMPORT_NAME).prune() == ['1.0.0']
+
+
+def _record_start(wheelhouse: Wheelhouse, version: str) -> None:
+    """Run the worker unit's ExecStartPre for version, as systemd would."""
+    subprocess.run(shlex.split(wheelhouse.prestart_command(version)), check=True)
+
+
+def test_prune_keeps_the_release_a_draining_worker_started_from_after_a_revert(install_root: pathlib.Path) -> None:
+    """2.0.0 runs and drains; 3.0.0 was activated, then 1.0.0 rebuilt and activated to revert."""
+    _make_versions(install_root / 'venvs', {'2.0.0': 100, '3.0.0': 200, '1.0.0': 300})
+    wheelhouse = Wheelhouse(install_root, _IMPORT_NAME)
+    _record_start(wheelhouse, '2.0.0')
+    assert wheelhouse.get_started_version() == '2.0.0'
+    os.symlink('venvs/1.0.0', install_root / 'current')
+
+    # 'current' and the newest other are 1.0.0 and 3.0.0; the running 2.0.0 stays too.
+    assert wheelhouse.prune() == []
+    # Once the worker has restarted on 1.0.0, its old release may go.
+    _record_start(wheelhouse, '1.0.0')
+    assert wheelhouse.prune() == ['2.0.0']
+    for target in ('../escape', '/srv/workload/venvs/3.0.0', 'venvs/../x'):
+        wheelhouse.started_link.unlink()
+        os.symlink(target, wheelhouse.started_link)
+        assert wheelhouse.get_started_version() is None
+
+
+def test_prune_right_after_activate_keeps_the_release_the_worker_still_drains_on(install_root: pathlib.Path) -> None:
+    """A charm may prune as soon as it activates, while the old worker drains for its restart."""
+    _make_versions(install_root / 'venvs', {'1.0.0': 100, '1.5.0': 200, '2.0.0': 300})
+    os.symlink('venvs/1.0.0', install_root / 'current')
+    wheelhouse = Wheelhouse(install_root, _IMPORT_NAME)
+    _record_start(wheelhouse, '1.0.0')
+
+    wheelhouse.activate('2.0.0')
+    # 2.0.0 is in service and 1.5.0 the newest other; 1.0.0 still runs.
+    assert wheelhouse.prune() == []
+    assert sorted(path.name for path in (install_root / 'venvs').iterdir()) == ['1.0.0', '1.5.0', '2.0.0']
+
+
+def test_a_worker_started_from_its_interpreter_keeps_its_release_after_activate(install_root: pathlib.Path) -> None:
+    """A draining worker imports its own release's modules, whatever 'current' names by then."""
+    for version in ('1.0.0', '2.0.0'):
+        venv = install_root / 'venvs' / version
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, env=utils.clean_env())
+        site = next(venv.glob('lib/python3*/site-packages'))
+        (site / 'lazy_module.py').write_text(f'VERSION = {version!r}\n')
+    wheelhouse = Wheelhouse(install_root, 'lazy_module')
+    wheelhouse.activate('1.0.0')
+    script = 'import sys; print(flush=True); sys.stdin.readline(); import lazy_module; print(lazy_module.VERSION)'
+
+    def start(python: pathlib.Path) -> subprocess.Popen[str]:
+        worker = subprocess.Popen(
+            [str(python), '-c', script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=utils.clean_env(),
+        )
+        assert worker.stdout is not None and worker.stdout.readline() == '\n'
+        return worker
+
+    own = start(wheelhouse.interpreter('1.0.0'))
+    through_current = start(install_root / 'current' / 'bin' / 'python')
+    wheelhouse.activate('2.0.0')
+    assert own.communicate('\n', timeout=60)[0].strip() == '1.0.0'
+    # Started through 'current', the same worker would run the next release's modules.
+    assert through_current.communicate('\n', timeout=60)[0].strip() == '2.0.0'
 
 
 def test_prune_can_be_asked_to_keep_only_what_is_in_service(install_root: pathlib.Path) -> None:
