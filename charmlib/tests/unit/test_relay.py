@@ -8,7 +8,9 @@ import logging
 import os
 import pathlib
 import pwd
+import shlex
 import socket
+import subprocess
 import sys
 import threading
 import typing
@@ -460,10 +462,29 @@ def test_the_worker_runs_a_copy_of_the_restart_step_before_it_starts(
     _installed(wired, fake_subprocess, monkeypatch)
     assert wired.prestart.read_text() == pathlib.Path(_relay_restart.__file__).read_text()
     assert wired.prestart.stat().st_mode & 0o777 == 0o700
-    assert relay.prestart_command(wired.root) == f'/usr/bin/python3 -I {wired.root}/.relay-restart.py'
+    assert relay.prestart_command(wired.root) == (
+        f"/bin/sh -c 'test ! -e {wired.prestart} || exec /usr/bin/python3 -I {wired.prestart}'"
+    )
     compile(wired.prestart.read_text(), str(wired.prestart), 'exec')
     wired.configure(enabled=False, version='', agent_env=wired.root / 'agent.env')
     assert not wired.prestart.exists()
+
+
+def test_the_worker_unit_steps_run_the_copy_only_while_it_is_installed(tmp_path: pathlib.Path) -> None:
+    def step(command: str) -> tuple[int, bytes, bytes]:
+        # systemd splits the command line on the same quotes.
+        result = subprocess.run(shlex.split(command), capture_output=True, timeout=30, check=False)
+        return result.returncode, result.stdout, result.stderr
+
+    # With transcript capture off, nothing installs the copy: each worker start and stop says nothing.
+    assert step(relay.prestart_command(tmp_path)) == (0, b'', b'')
+    assert step(relay.poststop_command(tmp_path)) == (0, b'', b'')
+    (tmp_path / relay.PRESTART).write_text('import sys\nprint(sys.argv[1:])\nsys.exit(3)\n')
+    assert step(relay.prestart_command(tmp_path)) == (3, b'[]\n', b'')
+    assert step(relay.poststop_command(tmp_path)) == (3, b"['--after-stop']\n", b'')
+    for unsafe in ("/opt/it's", '/opt/a b', '/opt/$HOME', '/opt/50%', 'opt/relative'):
+        with pytest.raises(ValueError, match='invalid relay helper path'):
+            relay.prestart_command(pathlib.Path(unsafe))
 
 
 def _held(root: pathlib.Path, version: str = '0.9') -> None:
@@ -583,7 +604,9 @@ def test_a_removal_waits_for_the_worker_to_drain_and_its_stop_runs_it(
     # The worker still drains: its sandboxes keep their model route.
     assert not any('disable' in call.argv for call in calls)
     assert wired.definition.exists() and wired.environment.exists()
-    assert relay.poststop_command(wired.root) == f'/usr/bin/python3 -I {wired.root}/.relay-restart.py --after-stop'
+    assert relay.poststop_command(wired.root) == (
+        f"/bin/sh -c 'test ! -e {wired.prestart} || exec /usr/bin/python3 -I {wired.prestart} --after-stop'"
+    )
     # The worker's ExecStopPost, once it has exited.
     calls = fake_subprocess(_running)
     assert _relay_restart.remove_if_marked(wired.root)
