@@ -2,8 +2,10 @@
 
 import collections.abc
 import contextlib
+import functools
 import json
 import logging
+import os
 import pathlib
 import pwd
 import socket
@@ -16,7 +18,7 @@ import ops
 import pytest
 from ops import testing
 
-from charmlibs.seceng import relay
+from charmlibs.seceng import relay, utils
 from charmlibs.seceng.relay import RecordingService
 
 from conftest import FakeSubprocess
@@ -92,6 +94,34 @@ def test_the_relay_runs_as_its_own_hardened_user(
     assert commands[0][:2] == ['/usr/sbin/useradd', '--system'] and commands[0][-1] == relay.USER
     assert ['/usr/bin/systemctl', 'restart', 'seceng-relay'] in commands
     assert all('PYTHONPATH' not in call.env and 'VIRTUAL_ENV' not in call.env for call in calls)
+
+
+def test_a_fresh_unit_installs_and_starts_its_relay_through_the_secure_writer(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A unit's layout, written by the real primitive: each pair of writes reuses descriptor numbers.
+    root = tmp_path / 'opt' / 'seceng-backporting-agent'
+    units = tmp_path / 'etc' / 'systemd' / 'system'
+    venv = root / 'venvs' / '1.0'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'seceng-relay').write_text('#!/bin/sh\n')
+    (venv / 'bin' / 'seceng-relay').chmod(0o755)
+    marker = venv / 'lib' / 'python3.12' / 'site-packages' / 'seceng_common' / 'relay' / 'fs.py'
+    marker.parent.mkdir(parents=True)
+    marker.write_text('')
+    units.mkdir(parents=True)
+    for directory in (root, units):
+        directory.chmod(0o755)
+    (root / 'agent.env').write_text(_AGENT_ENV)
+    user = pwd.getpwuid(os.getuid()).pw_name
+    monkeypatch.setattr(utils, 'open_file_secure', functools.partial(utils.open_file_secure, user=user))
+    fake_subprocess(lambda argv: 1 if 'is-active' in argv else 0)
+    service = RecordingService(root, 'seceng-backporting-agent', units, worker_service='seceng-backporting-agent')
+    assert not service.configure(enabled=True, version='1.0', agent_env=root / 'agent.env')
+    assert service.definition.read_text().startswith('# Managed seceng recording service\n')
+    assert service.environment.read_text().startswith('OPENROUTER_API_KEY=fixture-key\n')
+    assert service.applied.read_text()
+    assert service.running_version.read_text() == '1.0\n'
 
 
 def test_an_unchanged_running_service_is_left_alone(

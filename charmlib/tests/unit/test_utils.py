@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: LGPL-3.0-only
 
-"""Tests for the subprocess helpers."""
+"""Tests for the subprocess helpers and the secure writer."""
 
 from __future__ import annotations
 
 import os
+import pathlib
+import pwd
 
 import pytest
 
@@ -61,3 +63,30 @@ def test_stderr_detail_reports_the_last_meaningful_line(stderr: bytes, expected:
 
 def test_stderr_detail_truncates_a_line_too_long_for_a_status_message() -> None:
     assert utils.stderr_detail(b'x' * 500) == ': ' + 'x' * 200
+
+
+@pytest.mark.parametrize(
+    'second',
+    [
+        # As deep as the first: the second file reuses the first one's descriptor number.
+        pathlib.Path('b', 'two'),
+        # One level deeper, as /etc/systemd/system is than /opt/<app>: its directory reuses it.
+        pathlib.Path('b', 'c', 'two'),
+    ],
+)
+def test_open_file_secure_survives_a_file_kept_past_its_block(tmp_path: pathlib.Path, second: pathlib.Path) -> None:
+    # The test's own user may traverse the pytest directories it owns.
+    user = pwd.getpwuid(os.getuid()).pw_name
+    first = tmp_path / 'a' / 'one'
+    target = tmp_path / second
+    for directory in (first.parent, target.parent):
+        directory.mkdir(parents=True)
+        directory.chmod(0o700)
+    with utils.open_file_secure(first, user=user) as stream:
+        stream.write('one')
+    # Rebinding the name drops the first file only once the second write holds its descriptors.
+    with utils.open_file_secure(target, user=user) as stream:
+        stream.write('two')
+    assert stream.closed
+    assert first.read_text() == 'one'
+    assert target.read_text() == 'two'
