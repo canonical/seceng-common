@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 import uuid
 from contextlib import ExitStack
 from decimal import Decimal
@@ -474,6 +475,39 @@ def test_one_host_budget_bounds_every_listener_together():
         finally:
             release.set()
             held.join(5)
+
+
+def test_a_burst_of_connections_waits_for_a_busy_listener(monkeypatch):
+    from seceng_common.relay import http as relay_http
+
+    process_request = relay_http._RelayServer.process_request
+
+    def busy(self, request, client_address):
+        # A loaded host: the accept loop falls behind the box's burst.
+        time.sleep(0.05)
+        process_request(self, request, client_address)
+
+    monkeypatch.setattr(relay_http._RelayServer, "process_request", busy)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=b"{}"))
+    burst = 12
+    start = threading.Barrier(burst)
+    answers, errors = [], []
+
+    def call():
+        start.wait()
+        try:
+            answers.append(_raw(path, _post(b"/api/v1/models")))
+        except OSError as exc:
+            errors.append(type(exc).__name__)
+
+    with model_relay(api_key="k", transport=transport) as path:
+        threads = [threading.Thread(target=call) for _ in range(burst)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+    assert errors == []
+    assert len(answers) == burst and all(b" 200 " in answer for answer in answers)
 
 
 def test_a_failing_span_factory_is_logged_and_never_alters_forwarding(caplog):
