@@ -141,9 +141,15 @@ def _raw(path, request, *, half_close=False):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wire:
         wire.settimeout(5)
         wire.connect(str(path))
-        wire.sendall(request)
-        if half_close:
-            wire.shutdown(socket.SHUT_WR)
+        unsent: OSError | None = None
+        try:
+            wire.sendall(request)
+            if half_close:
+                wire.shutdown(socket.SHUT_WR)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            # A connection over the cap is answered and closed unread, maybe before
+            # the request is sent; the answer is still there to read, as httpx reads it.
+            unsent = exc
         answer = bytearray()
         try:
             while chunk := wire.recv(65536):
@@ -152,6 +158,8 @@ def _raw(path, request, *, half_close=False):
             # A shed connection is closed with the request unread, after its answer.
             if not answer:
                 raise
+        if unsent is not None and not answer:
+            raise unsent
         return bytes(answer)
 
 
