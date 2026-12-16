@@ -40,7 +40,7 @@ def test_send_is_best_effort_and_bounded(monkeypatch):
     monkeypatch.setattr(reporter._opener, "open", open_request)
     assert reporter.send_once()
     assert calls == [
-        ({"worker": "fixture", "expected_interval_seconds": 60}, "Bearer dummy-token", 5)
+        ({"worker": "fixture", "expected_interval_seconds": 60}, "Bearer dummy-token", 15)
     ]
     assert reporter.counts() == (1, 0)
     reporter._max_body_bytes = 64

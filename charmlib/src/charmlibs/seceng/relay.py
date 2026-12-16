@@ -90,6 +90,21 @@ def registered_sandboxes(control: Path) -> int | None:
     return _relay_restart.registrations(control)
 
 
+def _helper_command(root: Path, *arguments: str) -> str:
+    """Run the copy of :mod:`._relay_restart`, or exit 0 without output while it is not installed.
+
+    The copy is installed only while the relay is configured, but the worker
+    unit runs it either way: with transcript capture off, every worker start and
+    stop would log that python3 cannot open it.
+    """
+    helper = str(root / PRESTART)
+    # Quoted for systemd and the shell alike: no quote, space, $, % or backslash.
+    if not re.fullmatch(r'/[A-Za-z0-9._/+@-]*', helper):
+        raise ValueError('invalid relay helper path')
+    run = ' '.join(('exec /usr/bin/python3 -I', helper, *arguments))
+    return f"/bin/sh -c 'test ! -e {helper} || {run}'"
+
+
 def prestart_command(root: Path) -> str:
     """Return the worker unit's ``ExecStartPre=-`` command that applies a held relay restart.
 
@@ -97,17 +112,19 @@ def prestart_command(root: Path) -> str:
     relay if nothing is registered, and waits for it to answer, so the new
     worker never registers a sandbox with a relay about to restart. The ``-``
     prefix belongs in the unit: a failure there must not stop the worker.
+    Without a configured relay it does nothing.
     """
-    return f'/usr/bin/python3 -I {root / PRESTART}'
+    return _helper_command(root)
 
 
 def poststop_command(root: Path) -> str:
     """Return the worker unit's ``ExecStopPost=-`` command that removes a relay marked for removal.
 
     It runs once the worker has drained and exited (:meth:`RecordingService.remove`),
-    so the relay outlives every sandbox the worker still served.
+    so the relay outlives every sandbox the worker still served. Without a
+    configured relay it does nothing.
     """
-    return f'/usr/bin/python3 -I {root / PRESTART} --after-stop'
+    return _helper_command(root, '--after-stop')
 
 
 def runs_unprivileged(venv: Path) -> bool:

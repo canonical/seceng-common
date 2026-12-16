@@ -2,11 +2,15 @@
 
 import collections.abc
 import contextlib
+import functools
 import json
 import logging
+import os
 import pathlib
 import pwd
+import shlex
 import socket
+import subprocess
 import sys
 import threading
 import typing
@@ -16,7 +20,7 @@ import ops
 import pytest
 from ops import testing
 
-from charmlibs.seceng import relay
+from charmlibs.seceng import relay, utils
 from charmlibs.seceng.relay import RecordingService
 
 from conftest import FakeSubprocess
@@ -92,6 +96,34 @@ def test_the_relay_runs_as_its_own_hardened_user(
     assert commands[0][:2] == ['/usr/sbin/useradd', '--system'] and commands[0][-1] == relay.USER
     assert ['/usr/bin/systemctl', 'restart', 'seceng-relay'] in commands
     assert all('PYTHONPATH' not in call.env and 'VIRTUAL_ENV' not in call.env for call in calls)
+
+
+def test_a_fresh_unit_installs_and_starts_its_relay_through_the_secure_writer(
+    tmp_path: pathlib.Path, fake_subprocess: FakeSubprocess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A unit's layout, written by the real primitive: each pair of writes reuses descriptor numbers.
+    root = tmp_path / 'opt' / 'seceng-backporting-agent'
+    units = tmp_path / 'etc' / 'systemd' / 'system'
+    venv = root / 'venvs' / '1.0'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'seceng-relay').write_text('#!/bin/sh\n')
+    (venv / 'bin' / 'seceng-relay').chmod(0o755)
+    marker = venv / 'lib' / 'python3.12' / 'site-packages' / 'seceng_common' / 'relay' / 'fs.py'
+    marker.parent.mkdir(parents=True)
+    marker.write_text('')
+    units.mkdir(parents=True)
+    for directory in (root, units):
+        directory.chmod(0o755)
+    (root / 'agent.env').write_text(_AGENT_ENV)
+    user = pwd.getpwuid(os.getuid()).pw_name
+    monkeypatch.setattr(utils, 'open_file_secure', functools.partial(utils.open_file_secure, user=user))
+    fake_subprocess(lambda argv: 1 if 'is-active' in argv else 0)
+    service = RecordingService(root, 'seceng-backporting-agent', units, worker_service='seceng-backporting-agent')
+    assert not service.configure(enabled=True, version='1.0', agent_env=root / 'agent.env')
+    assert service.definition.read_text().startswith('# Managed seceng recording service\n')
+    assert service.environment.read_text().startswith('OPENROUTER_API_KEY=fixture-key\n')
+    assert service.applied.read_text()
+    assert service.running_version.read_text() == '1.0\n'
 
 
 def test_an_unchanged_running_service_is_left_alone(
@@ -430,10 +462,29 @@ def test_the_worker_runs_a_copy_of_the_restart_step_before_it_starts(
     _installed(wired, fake_subprocess, monkeypatch)
     assert wired.prestart.read_text() == pathlib.Path(_relay_restart.__file__).read_text()
     assert wired.prestart.stat().st_mode & 0o777 == 0o700
-    assert relay.prestart_command(wired.root) == f'/usr/bin/python3 -I {wired.root}/.relay-restart.py'
+    assert relay.prestart_command(wired.root) == (
+        f"/bin/sh -c 'test ! -e {wired.prestart} || exec /usr/bin/python3 -I {wired.prestart}'"
+    )
     compile(wired.prestart.read_text(), str(wired.prestart), 'exec')
     wired.configure(enabled=False, version='', agent_env=wired.root / 'agent.env')
     assert not wired.prestart.exists()
+
+
+def test_the_worker_unit_steps_run_the_copy_only_while_it_is_installed(tmp_path: pathlib.Path) -> None:
+    def step(command: str) -> tuple[int, bytes, bytes]:
+        # systemd splits the command line on the same quotes.
+        result = subprocess.run(shlex.split(command), capture_output=True, timeout=30, check=False)
+        return result.returncode, result.stdout, result.stderr
+
+    # With transcript capture off, nothing installs the copy: each worker start and stop says nothing.
+    assert step(relay.prestart_command(tmp_path)) == (0, b'', b'')
+    assert step(relay.poststop_command(tmp_path)) == (0, b'', b'')
+    (tmp_path / relay.PRESTART).write_text('import sys\nprint(sys.argv[1:])\nsys.exit(3)\n')
+    assert step(relay.prestart_command(tmp_path)) == (3, b'[]\n', b'')
+    assert step(relay.poststop_command(tmp_path)) == (3, b"['--after-stop']\n", b'')
+    for unsafe in ("/opt/it's", '/opt/a b', '/opt/$HOME', '/opt/50%', 'opt/relative'):
+        with pytest.raises(ValueError, match='invalid relay helper path'):
+            relay.prestart_command(pathlib.Path(unsafe))
 
 
 def _held(root: pathlib.Path, version: str = '0.9') -> None:
@@ -553,7 +604,9 @@ def test_a_removal_waits_for_the_worker_to_drain_and_its_stop_runs_it(
     # The worker still drains: its sandboxes keep their model route.
     assert not any('disable' in call.argv for call in calls)
     assert wired.definition.exists() and wired.environment.exists()
-    assert relay.poststop_command(wired.root) == f'/usr/bin/python3 -I {wired.root}/.relay-restart.py --after-stop'
+    assert relay.poststop_command(wired.root) == (
+        f"/bin/sh -c 'test ! -e {wired.prestart} || exec /usr/bin/python3 -I {wired.prestart} --after-stop'"
+    )
     # The worker's ExecStopPost, once it has exited.
     calls = fake_subprocess(_running)
     assert _relay_restart.remove_if_marked(wired.root)

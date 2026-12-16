@@ -178,6 +178,8 @@ def open_file_secure(
 
     If a directory exists, its mode and owner/group are not changed.
 
+    The yielded file is closed when the block exits.
+
     For example, if the path is /var/lib/foo!mode=710,gid/bar!uid,gid/baz:
       - /var and /var/lib and created as owned by root:root and with mode 700
         (although they would normally exist).
@@ -275,13 +277,17 @@ def open_file_secure(
 
         os.chown(file_fd, uid if uid is not None else -1, gid if gid is not None else -1)
 
+        # The exit stack closes file_fd, so the file object must not own it:
+        # a caller's reference outliving the block would otherwise close the
+        # descriptor number a later open reuses once that reference is dropped.
         fileobj: typing.BinaryIO | typing.TextIO
         if text:
-            fileobj = open(file_fd, 'w')
+            fileobj = open(file_fd, 'w', closefd=False)
         else:
-            fileobj = open(file_fd, 'wb')
+            fileobj = open(file_fd, 'wb', closefd=False)
         # mypy does not handle the much simpler:
-        # fileobj = open(file_fd, 'w' if text else 'wb')
+        # fileobj = open(file_fd, 'w' if text else 'wb', closefd=False)
+        exit_stack.callback(fileobj.close)
         yield fileobj
         fileobj.flush()
 

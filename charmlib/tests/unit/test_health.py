@@ -196,3 +196,122 @@ def test_the_activities_a_draining_worker_runs_are_read_from_a_current_file(tmp_
         assert activities_in_flight(path, max_age=age, now=NOW) is None
     path.write_text('{')
     assert activities_in_flight(path, max_age=age, now=NOW) is None
+
+
+def _versioned(
+    path: pathlib.Path, version: str | None = 'v0.1.0-rc16', progress: datetime.timedelta | None = None
+) -> ops.StatusBase:
+    return status_from_health_file(
+        path, now=NOW, max_age=datetime.timedelta(minutes=3), progress_max_age=progress, worker_version=version
+    )
+
+
+def test_the_worker_version_leads_every_status(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report()))
+    assert _versioned(path) == ops.ActiveStatus('worker v0.1.0-rc16: preflight is ready')
+    path.write_text(json.dumps(_report(dependencies={'s3': False, 'temporal': True}, preflight_ok=False)))
+    assert _versioned(path) == ops.BlockedStatus('worker v0.1.0-rc16: dependencies are not ready (s3)')
+    path.write_text(json.dumps(_report(updated_at=(NOW - datetime.timedelta(hours=1)).isoformat())))
+    assert _versioned(path) == ops.WaitingStatus('worker v0.1.0-rc16: health is stale')
+    path.write_text('{')
+    assert _versioned(path) == ops.WaitingStatus('worker v0.1.0-rc16: health is unavailable')
+    progress = datetime.timedelta(minutes=10)
+    path.write_text(json.dumps(_report()))
+    assert _versioned(path, progress=progress) == ops.WaitingStatus('worker v0.1.0-rc16: has not reported its queues')
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()})))
+    assert _versioned(path, progress=progress) == ops.ActiveStatus('worker v0.1.0-rc16: preflight is ready')
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={}, unchecked_polls=['queue'])))
+    assert _versioned(path, progress=progress) == ops.ActiveStatus(
+        'worker v0.1.0-rc16: preflight is ready; queue poll unchecked: DescribeTaskQueue denied'
+    )
+
+
+@pytest.mark.parametrize('version', [None, '', ' v1', 'v1\nblocked', 'v' * 65])
+def test_a_missing_or_odd_version_is_left_out(tmp_path: pathlib.Path, version: str | None) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report()))
+    assert _versioned(path, version) == ops.ActiveStatus('worker preflight is ready')
+
+
+def test_a_blocked_unit_names_its_failed_checks_and_nothing_else(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_report(dependencies={'vmp_api': False, 's3': False, 'temporal': True})))
+    assert _status(path) == ops.BlockedStatus('worker dependencies are not ready (s3, vmp_api)')
+    # A preflight failure with every listed check passing names none.
+    path.write_text(json.dumps(_report(preflight_ok=False)))
+    assert _status(path) == ops.BlockedStatus('worker dependencies are not ready')
+    failed = dict.fromkeys(('a', 'b', 'c', 'd', 'e', 'f'), False)
+    path.write_text(json.dumps(_report(dependencies={**failed, 'https://user:pass@host': False})))
+    status = _status(path)
+    assert status == ops.BlockedStatus('worker dependencies are not ready (a, b, c, d, +3 more)')
+    path.write_text(json.dumps(_report(dependencies={'https://user:pass@host': False, 'S3 Bucket': False})))
+    assert _status(path) == ops.BlockedStatus('worker dependencies are not ready (other)')
+
+
+def _old_poll(**updates: object) -> dict[str, object]:
+    polled = (NOW - datetime.timedelta(minutes=17)).isoformat()
+    return _report(task_queues=['queue'], last_polls={'queue': polled}, **updates)
+
+
+def test_a_worker_with_every_activity_slot_in_use_is_busy_not_stalled(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    progress = datetime.timedelta(minutes=10)
+    # crucible/49 on staging: two activities in two slots, its last poll 17 minutes old.
+    path.write_text(json.dumps(_old_poll(in_flight=2, activity_slots=2)))
+    assert _versioned(path, progress=progress) == ops.ActiveStatus(
+        'worker v0.1.0-rc16: preflight is ready; busy: 2 of 2 activity slots in use'
+    )
+    # A free slot and no poll: the poller is stuck, not busy.
+    path.write_text(json.dumps(_old_poll(in_flight=1, activity_slots=2)))
+    assert _versioned(path, progress=progress) == ops.WaitingStatus(
+        'worker v0.1.0-rc16: has not polled its queues recently'
+    )
+    # A worker that does not report its slots is busy with any activity running.
+    path.write_text(json.dumps(_old_poll(in_flight=1)))
+    assert _progress(path) == ops.ActiveStatus('worker preflight is ready; busy with 1 activity')
+    path.write_text(json.dumps(_old_poll(in_flight=0)))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues recently')
+    path.write_text(json.dumps(_old_poll()))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues recently')
+    # A queue the busy worker never polled is excused too; a recent poll needs no excuse.
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={}, in_flight=2, activity_slots=2)))
+    assert _progress(path) == ops.ActiveStatus('worker preflight is ready; busy: 2 of 2 activity slots in use')
+    path.write_text(
+        json.dumps(_report(task_queues=['queue'], last_polls={'queue': NOW.isoformat()}, in_flight=2, activity_slots=2))
+    )
+    assert _progress(path) == ops.ActiveStatus('worker preflight is ready')
+    # Busy never hides a failed dependency, a poll from the future or an unlisted queue set.
+    path.write_text(json.dumps(_old_poll(in_flight=2, activity_slots=2, dependencies={'s3': False})))
+    assert _progress(path) == ops.BlockedStatus('worker dependencies are not ready (s3)')
+    future = (NOW + datetime.timedelta(minutes=5)).isoformat()
+    path.write_text(json.dumps(_report(task_queues=['queue'], last_polls={'queue': future}, in_flight=2)))
+    assert _progress(path) == ops.WaitingStatus('worker has not polled its queues recently')
+    path.write_text(json.dumps(_report(in_flight=2)))
+    assert _progress(path) == ops.WaitingStatus('worker has not reported its queues')
+
+
+def test_busy_and_unchecked_queues_both_say_so(tmp_path: pathlib.Path) -> None:
+    path = tmp_path / 'health.json'
+    polled = (NOW - datetime.timedelta(minutes=17)).isoformat()
+    path.write_text(
+        json.dumps(
+            _report(
+                task_queues=['queue', 'other'],
+                last_polls={'other': polled},
+                unchecked_polls=['queue'],
+                in_flight=3,
+                activity_slots=3,
+            )
+        )
+    )
+    assert _progress(path) == ops.ActiveStatus(f'{UNCHECKED_POLL_STATUS}; busy: 3 of 3 activity slots in use')
+
+
+@pytest.mark.parametrize(
+    'counts', [{'in_flight': -1}, {'in_flight': True}, {'in_flight': 1, 'activity_slots': 0}, {'activity_slots': '2'}]
+)
+def test_a_malformed_activity_count_is_unavailable(tmp_path: pathlib.Path, counts: dict[str, object]) -> None:
+    path = tmp_path / 'health.json'
+    path.write_text(json.dumps(_old_poll(**{'in_flight': 1, **counts})))
+    assert _progress(path) == ops.WaitingStatus('worker health is unavailable')

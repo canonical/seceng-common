@@ -10,6 +10,10 @@ from urllib.request import Request
 from seceng_common.no_proxy import opener_for
 from seceng_common.vmp_http import NoRedirect, checked_endpoint, checked_token
 
+#: How long one probe waits to connect, and then for each read: the heartbeat's
+#: bound, as both reach VMP over the same route (3-7 s connects on staging).
+TIMEOUT_SECONDS = 15
+
 
 class DependencyProbe:
     """Read VMP's database and S3 status without forwarding credentials elsewhere."""
@@ -51,7 +55,7 @@ class DependencyProbe:
     def _read(self) -> dict[str, bool] | None:
         try:
             request = Request(self._url, headers={"Authorization": f"Bearer {self._token}"})
-            with self._opener.open(request, timeout=5) as response:
+            with self._opener.open(request, timeout=TIMEOUT_SECONDS) as response:
                 raw = response.read(1025)
                 if response.status != 200 or len(raw) > 1024:
                     return None

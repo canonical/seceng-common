@@ -26,6 +26,10 @@ _UNIT = re.compile(r"[A-Za-z0-9_.:/+-]{1,200}\Z")
 _VERSION = re.compile(r"[A-Za-z0-9_.:+-]{0,200}\Z")
 _MAX_NAMES = 32
 _MAX_INTERVAL_SECONDS = 604800
+#: How long one heartbeat waits to connect, and then for each read. A connect to
+#: VMP took 3-7 s on staging, so 5 s dropped beats; this stays well inside the
+#: default 60 s interval.
+TIMEOUT_SECONDS = 15
 # VMP answered, and refused the report itself: VMP is up, the body is wrong. A 404
 # is an API from before the heartbeat route: rolled back, it costs telemetry only.
 _REFUSED = frozenset({400, 404, 413, 422})
@@ -158,7 +162,7 @@ class HeartbeatReporter:
         snapshot: Callable[[], dict[str, Any]],
         *,
         interval_seconds: int = 60,
-        timeout_seconds: float = 5,
+        timeout_seconds: float = TIMEOUT_SECONDS,
         max_body_bytes: int = 16384,
         failure_threshold: int = 3,
     ) -> None:

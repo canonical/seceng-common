@@ -459,6 +459,10 @@ class _RelayServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     daemon_threads = True
     block_on_close = False
+    # A box opens up to eight calls at once. Past socketserver's backlog of 5,
+    # a connect made while the accept loop is busy fails with EAGAIN, before
+    # the connection cap can answer it with its retryable 503.
+    request_queue_size = socket.SOMAXCONN
 
     def __init__(
         self,

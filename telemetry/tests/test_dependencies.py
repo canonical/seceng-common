@@ -1,11 +1,13 @@
 """The worker health token is sent only to its intended dependency probe."""
 
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from seceng_common.dependencies import DependencyProbe
+from seceng_common.heartbeat import HeartbeatReporter
 
 
 @pytest.mark.parametrize(
@@ -57,3 +59,22 @@ def test_probe_checks_each_dependency_and_does_not_follow_redirects():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_probe_waits_as_long_as_the_heartbeat_and_less_than_its_interval(monkeypatch):
+    endpoint = "http://localhost:9999/api/v1/workers/heartbeat"
+    probe = DependencyProbe(endpoint, "fixture-token")
+    body = b'{"database":true,"s3":true}'
+    timeouts = []
+
+    @contextmanager
+    def open_request(_request, timeout):
+        timeouts.append(timeout)
+        yield type("Response", (), {"status": 200, "read": lambda _self, _size: body})()
+
+    monkeypatch.setattr(probe._opener, "open", open_request)
+    assert probe.check() == {"database": True, "s3": True}
+    # A connect to VMP took 3-7 s on staging: both clients wait 15 s, inside the 60 s beat.
+    reporter = HeartbeatReporter(endpoint, "fixture-token", dict)
+    assert timeouts == [15] == [reporter._timeout]
+    assert reporter._interval == 60

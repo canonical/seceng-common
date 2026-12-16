@@ -142,3 +142,30 @@ def test_the_file_counts_the_activities_running_now(tmp_path):
         report["in_flight"] = invalid
         assert not reporter.write_once()
         assert json.loads(path.read_text())["in_flight"] == 3
+
+
+def test_the_file_carries_the_workers_activity_slots(tmp_path):
+    from seceng_common.heartbeat import heartbeat_body
+    from seceng_common.temporal_health import ActivityTracker
+
+    path = tmp_path / "health.json"
+    tracker = ActivityTracker()
+    report = {"preflight_ok": True, "dependencies": {}, **tracker.snapshot()}
+    reporter = LocalHealthReporter(path, lambda: report)
+    assert reporter.write_once()
+    # Unknown until the worker says: the charm then counts any running activity as full.
+    assert "activity_slots" not in json.loads(path.read_text())
+    tracker.set_activity_slots(2)
+    report.update(tracker.snapshot())
+    assert reporter.write_once()
+    assert json.loads(path.read_text())["activity_slots"] == 2
+    # VMP refuses a heartbeat with a field it does not know: the count stays local.
+    assert "activity_slots" not in heartbeat_body(
+        {**report, "worker": "fixture", "unit": "fixture/0"}, 60
+    )
+    for invalid in (0, -1, True, 2**31, "2"):
+        with pytest.raises(ValueError):
+            tracker.set_activity_slots(invalid)
+        report["activity_slots"] = invalid
+        assert not reporter.write_once()
+        assert json.loads(path.read_text())["activity_slots"] == 2
