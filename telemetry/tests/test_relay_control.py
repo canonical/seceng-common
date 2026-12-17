@@ -11,6 +11,7 @@ import uuid
 import httpx
 import pytest
 
+from seceng_common.relay import control
 from seceng_common.relay.client import RelayClient, RelayClientError, RelayRegistration
 from seceng_common.relay.control import ControlError, ControlServer
 from seceng_common.relay.http import HostBudget
@@ -212,8 +213,53 @@ def test_a_client_lease_ends_with_its_process(tmp_path):
         service.close()
 
 
-def test_a_refused_peer_is_logged(tmp_path, caplog):
-    service, path = _service(tmp_path, allowed_uid=os.geteuid() + 1)
+def _stranger(monkeypatch, *taken):
+    """Make every control peer look like a user that is neither of ``taken``."""
+    uid = max(taken) + 1
+    monkeypatch.setattr(control, "_peer_uid", lambda _connection: uid)
+
+
+def test_the_control_socket_admits_its_worker_and_its_own_user_only(tmp_path, monkeypatch, caplog):
+    from seceng_common.relay.service import _report_health
+
+    relay = os.geteuid()
+    # A root worker beside a relay that runs as its own user (another worker for a root relay).
+    worker = 0 if relay else 1000
+    service, path = _service(tmp_path, allowed_uid=worker)
+    service.start()
+    try:
+        # The relay's own readiness check, as the kernel sees it: no peer is faked.
+        _report_health(path, True)
+        report = json.loads(path.with_name("relay-health.json").read_bytes())
+        assert report["preflight_ok"]
+        assert report["dependencies"] == {"control_socket": True, "spool": True}
+        monkeypatch.setattr(control, "_peer_uid", lambda _connection: worker)
+        assert _request(path, {"op": "registrations"}) == {"ok": True, "active": 0}
+        _stranger(monkeypatch, relay, worker)
+        with caplog.at_level(logging.WARNING, logger="seceng_common.relay.control"):
+            assert _request(path, {"op": "registrations"}) is None
+            assert _wait_for(lambda: "relay control: peer refused" in caplog.messages)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("relay", [0, 4242])
+def test_the_control_socket_admits_only_users_its_permissions_let_in(tmp_path, monkeypatch, relay):
+    # parse_config takes the relay's own user or root as the worker: the socket's
+    # 0700 directory and 0600 mode let in no one else, and neither does its peer check.
+    monkeypatch.setattr(os, "geteuid", lambda: relay)
+    for worker in {relay, 0}:
+        path = tmp_path / f"{relay}-{worker}.sock"
+        server = control._Server(path, None, worker, 1)
+        try:
+            assert server.allowed_uids == {relay, worker} <= {relay, 0}
+        finally:
+            server.server_close()
+
+
+def test_a_refused_peer_is_logged(tmp_path, caplog, monkeypatch):
+    service, path = _service(tmp_path)
+    _stranger(monkeypatch, os.geteuid())
     service.start()
     try:
         with caplog.at_level(logging.WARNING, logger="seceng_common.relay.control"):
@@ -239,8 +285,9 @@ def test_a_refused_request_is_logged_without_content(tmp_path, caplog):
         service.close()
 
 
-def test_wrong_peer_and_existing_or_unsafe_socket_are_rejected(tmp_path):
-    service, path = _service(tmp_path, allowed_uid=os.geteuid() + 1)
+def test_wrong_peer_and_existing_or_unsafe_socket_are_rejected(tmp_path, monkeypatch):
+    service, path = _service(tmp_path)
+    _stranger(monkeypatch, os.geteuid())
     service.start()
     try:
         assert _request(path, {"op": "anything"}) is None

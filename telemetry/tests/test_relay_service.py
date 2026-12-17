@@ -276,6 +276,43 @@ def test_a_relay_with_its_own_key_name_starts_and_stops(tmp_path, short_control)
     ]
 
 
+def test_a_relay_for_a_root_worker_reads_its_own_control_socket_as_up(tmp_path, short_control):
+    # The worker runs as root; the relay runs as this test's user, as its own service user does.
+    env = dict(
+        _environment(tmp_path, short_control),
+        SECENG_RELAY_ALLOWED_UID="0",
+        SECENG_RELAY_HEALTH_FILE_ENABLED="1",
+    )
+    health = Path(short_control) / "relay-health.json"
+    process = subprocess.Popen(
+        [sys.executable, "-m", "seceng_common.relay.service"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not health.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        report = json.loads(health.read_bytes())
+        # Two readiness checks: the first, and one after the next sweep.
+        time.sleep(1.5)
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)
+    assert report["preflight_ok"]
+    assert report["dependencies"] == {"control_socket": True, "spool": True}
+    assert process.returncode == 0 and stderr == ""
+    assert [json.loads(line)["message"] for line in stdout.splitlines()] == [
+        "relay service started",
+        "relay service stopped",
+    ]
+
+
 @pytest.mark.parametrize(
     ("setting", "value"),
     [("SECENG_RELAY_QUEUE_SIZE", None), ("OPENROUTER_KEY_NAME", "fixture key/name")],

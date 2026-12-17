@@ -49,6 +49,13 @@ class ControlError(Exception):
     """The local relay control service cannot start safely."""
 
 
+def _peer_uid(connection: socket.socket) -> int:
+    """The user of the process at the other end, as the kernel reports it."""
+    peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    _pid, uid, _gid = struct.unpack("3i", peer)
+    return cast(int, uid)
+
+
 class _Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     block_on_close = False
@@ -57,7 +64,9 @@ class _Server(socketserver.ThreadingUnixStreamServer):
         self, path: Path, registry: RelayRegistry, allowed_uid: int, max_connections: int
     ) -> None:
         self.registry = registry
-        self.allowed_uid = allowed_uid
+        # The worker, and the relay's own user, whose readiness check connects as it.
+        # The socket's 0700 directory and 0600 mode let only that user and root in.
+        self.allowed_uids = frozenset({allowed_uid, os.geteuid()})
         self.slots = threading.BoundedSemaphore(max_connections)
         self.ownership: dict[str, tuple[str, str]] = {}
         self.ownership_lock = threading.RLock()
@@ -93,9 +102,7 @@ class _Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         server = cast(_Server, self.server)
         connection = cast(socket.socket, self.request)
-        peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        _pid, uid, _gid = struct.unpack("3i", peer)
-        if uid != server.allowed_uid:
+        if _peer_uid(connection) not in server.allowed_uids:
             logger.warning("relay control: peer refused")
             return
         connection.settimeout(_SOCKET_TIMEOUT)
@@ -237,7 +244,11 @@ class _Handler(socketserver.BaseRequestHandler):
 
 
 class ControlServer:
-    """Serve one-request JSON messages on a private local Unix socket."""
+    """Serve one-request JSON messages on a private local Unix socket.
+
+    Only ``allowed_uid`` and the relay's own user may use it: a relay that runs
+    as its own user, for a root worker, still reads its own readiness.
+    """
 
     def __init__(
         self, path: Path, registry: RelayRegistry, *, allowed_uid: int, max_connections: int
