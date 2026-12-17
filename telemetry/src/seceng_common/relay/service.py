@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 from seceng_common.health import write_health_file
 from seceng_common.heartbeat import HeartbeatReporter
+from seceng_common.names import KEY_NAME
 from seceng_common.operational_logging import install_operational_logging
 from seceng_common.relay.client import RelayClient, RelayClientError
 from seceng_common.relay.control import ControlServer
@@ -44,7 +45,42 @@ logger = logging.getLogger(__name__)
 
 
 class ServiceConfigError(Exception):
-    """Relay configuration is absent or invalid; never includes values."""
+    """Relay configuration is absent or invalid; never includes values.
+
+    ``setting`` names the environment variable at fault, when there is one.
+    """
+
+    def __init__(self, message: str, *, setting: str | None = None) -> None:
+        super().__init__(message)
+        self.setting = setting
+
+
+#: Every setting :func:`parse_config` checks, and the fixed message an invalid
+#: one is logged by: its name, never its value.
+INVALID_SETTING_MESSAGES = {
+    "OPENROUTER_API_KEY": "relay setting OPENROUTER_API_KEY is invalid",
+    "OPENROUTER_KEY_NAME": "relay setting OPENROUTER_KEY_NAME is invalid",
+    "SECENG_RELAY_SPOOL_ROOT": "relay setting SECENG_RELAY_SPOOL_ROOT is invalid",
+    "SECENG_RELAY_CONTROL_SOCKET": "relay setting SECENG_RELAY_CONTROL_SOCKET is invalid",
+    "SECENG_RELAY_ALLOWED_UID": "relay setting SECENG_RELAY_ALLOWED_UID is invalid",
+    "SECENG_RELAY_MAX_ACTIVE": "relay setting SECENG_RELAY_MAX_ACTIVE is invalid",
+    "SECENG_RELAY_QUEUE_SIZE": "relay setting SECENG_RELAY_QUEUE_SIZE is invalid",
+    "SECENG_RELAY_MAX_CHUNK_BYTES": "relay setting SECENG_RELAY_MAX_CHUNK_BYTES is invalid",
+    "SECENG_RELAY_MAX_REQUEST_BYTES": "relay setting SECENG_RELAY_MAX_REQUEST_BYTES is invalid",
+    "SECENG_RELAY_MAX_RESPONSE_BYTES": "relay setting SECENG_RELAY_MAX_RESPONSE_BYTES is invalid",
+    "SECENG_RELAY_MAX_EVENT_BYTES": "relay setting SECENG_RELAY_MAX_EVENT_BYTES is invalid",
+    "SECENG_RELAY_MAX_RECORD_BYTES": "relay setting SECENG_RELAY_MAX_RECORD_BYTES is invalid",
+    "SECENG_RELAY_MAX_SPOOL_BYTES": "relay setting SECENG_RELAY_MAX_SPOOL_BYTES is invalid",
+    "SECENG_RELAY_MAX_REGISTRATIONS": "relay setting SECENG_RELAY_MAX_REGISTRATIONS is invalid",
+    "SECENG_RELAY_MAX_CONNECTIONS": "relay setting SECENG_RELAY_MAX_CONNECTIONS is invalid",
+    "SECENG_RELAY_MEMORY_MAX_BYTES": "relay setting SECENG_RELAY_MEMORY_MAX_BYTES is invalid",
+    "SECENG_RELAY_HEALTH_FILE_ENABLED": "relay setting SECENG_RELAY_HEALTH_FILE_ENABLED is invalid",
+    "SECENG_RELAY_DRAIN_SECONDS": "relay setting SECENG_RELAY_DRAIN_SECONDS is invalid",
+    "SECENG_RELAY_SWEEP_SECONDS": "relay setting SECENG_RELAY_SWEEP_SECONDS is invalid",
+    "SECENG_RELAY_MAX_HOST_CONNECTIONS": (
+        "relay setting SECENG_RELAY_MAX_HOST_CONNECTIONS is invalid"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -73,10 +109,10 @@ class ServiceConfig:
 def _integer(env: Mapping[str, str], name: str, *, minimum: int, maximum: int) -> int:
     value = env.get(name, "")
     if not value.isascii() or not value.isdecimal() or len(value) > 12:
-        raise ServiceConfigError("invalid relay configuration")
+        raise ServiceConfigError("invalid relay configuration", setting=name)
     result = int(value)
     if not minimum <= result <= maximum:
-        raise ServiceConfigError("invalid relay configuration")
+        raise ServiceConfigError("invalid relay configuration", setting=name)
     return result
 
 
@@ -88,16 +124,16 @@ def _optional_integer(
     return _integer(env, name, minimum=minimum, maximum=maximum)
 
 
-def _private_directory(path: Path) -> None:
+def _private_directory(path: Path, setting: str) -> None:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             if not private_directory(os.fstat(fd)):
-                raise ServiceConfigError("unsafe relay directory")
+                raise ServiceConfigError("unsafe relay directory", setting=setting)
         finally:
             os.close(fd)
     except OSError:
-        raise ServiceConfigError("unsafe relay directory") from None
+        raise ServiceConfigError("unsafe relay directory", setting=setting) from None
 
 
 def parse_config(env: Mapping[str, str]) -> ServiceConfig:
@@ -106,24 +142,26 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
     control = env.get("SECENG_RELAY_CONTROL_SOCKET", "")
     key = env.get("OPENROUTER_API_KEY", "")
     key_name = env.get("OPENROUTER_KEY_NAME", "")
-    if (
-        not spool
-        or not control
-        or not key
-        or key_name not in {"patching-staging", "patching-prod"}
-        or not Path(spool).is_absolute()
-        or not Path(control).is_absolute()
+    for setting, valid in (
+        ("SECENG_RELAY_SPOOL_ROOT", bool(spool) and Path(spool).is_absolute()),
+        ("SECENG_RELAY_CONTROL_SOCKET", bool(control) and Path(control).is_absolute()),
+        ("OPENROUTER_API_KEY", bool(key)),
+        # Any name VMP stores, such as one per worker's key.
+        ("OPENROUTER_KEY_NAME", KEY_NAME.fullmatch(key_name) is not None),
     ):
-        raise ServiceConfigError("invalid relay configuration")
+        if not valid:
+            raise ServiceConfigError("invalid relay configuration", setting=setting)
     uid = _integer(env, "SECENG_RELAY_ALLOWED_UID", minimum=0, maximum=2**31 - 1)
     # ControlServer uses a 0700 directory and 0600 socket: only this user, or
     # root through its DAC override, can traverse and connect. Any other UID
     # could not reach it, even if SO_PEERCRED allowed it.
     if uid not in (os.geteuid(), 0):
-        raise ServiceConfigError("control peer cannot access private socket")
+        raise ServiceConfigError(
+            "control peer cannot access private socket", setting="SECENG_RELAY_ALLOWED_UID"
+        )
     root, socket_path = Path(spool), Path(control)
-    _private_directory(root)
-    _private_directory(socket_path.parent)
+    _private_directory(root, "SECENG_RELAY_SPOOL_ROOT")
+    _private_directory(socket_path.parent, "SECENG_RELAY_CONTROL_SOCKET")
 
     def limit(name: str) -> int:
         return _integer(env, f"SECENG_RELAY_{name}", minimum=1, maximum=2**31 - 1)
@@ -147,7 +185,9 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
     max_registrations, max_connections = limit("MAX_REGISTRATIONS"), limit("MAX_CONNECTIONS")
     # Every registration holds its control connection as its lease.
     if max_connections <= max_registrations:
-        raise ServiceConfigError("invalid relay configuration")
+        raise ServiceConfigError(
+            "invalid relay configuration", setting="SECENG_RELAY_MAX_CONNECTIONS"
+        )
     # The unit's MemoryMax: the host's request budget derives from it, never set beside it.
     memory_max = _optional_integer(
         env,
@@ -159,10 +199,14 @@ def parse_config(env: Mapping[str, str]) -> ServiceConfig:
     try:
         max_host_request_bytes = host_request_bytes(memory_max)
     except ValueError:
-        raise ServiceConfigError("invalid relay configuration") from None
+        raise ServiceConfigError(
+            "invalid relay configuration", setting="SECENG_RELAY_MEMORY_MAX_BYTES"
+        ) from None
     health_flag = env.get("SECENG_RELAY_HEALTH_FILE_ENABLED", "0")
     if health_flag not in {"0", "1"}:
-        raise ServiceConfigError("invalid relay configuration")
+        raise ServiceConfigError(
+            "invalid relay configuration", setting="SECENG_RELAY_HEALTH_FILE_ENABLED"
+        )
     return ServiceConfig(
         spool_root=root,
         control_path=socket_path,
@@ -315,6 +359,7 @@ def main() -> int:
             "relay service failed",
             "relay tracing unavailable",
             "relay heartbeat unavailable",
+            *INVALID_SETTING_MESSAGES.values(),
         },
         logger_names={__name__, "seceng_common.relay.http"},
         component="seceng-relay",
@@ -328,6 +373,12 @@ def main() -> int:
             old[signum] = signal.signal(signum, lambda _signum, _frame: stop.set())
         run_service(config, stop)
         return 0
+    except ServiceConfigError as err:
+        # One of the registered literals above, chosen by the setting's name.
+        if (refused := INVALID_SETTING_MESSAGES.get(err.setting or "")) is not None:
+            logger.error(refused)
+        logger.error("relay service failed")
+        return 1
     except Exception:
         logger.error("relay service failed")
         return 1

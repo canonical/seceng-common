@@ -36,14 +36,18 @@ def test_every_library_message_is_registered_for_installed_handlers():
     import seceng_common
     from seceng_common.operational_logging import SHARED_MESSAGES
     from seceng_common.relay.http import _REFUSALS
+    from seceng_common.relay.service import INVALID_SETTING_MESSAGES
 
     root = Path(seceng_common.__file__).parent
     assert set(_REFUSALS.values()) <= SHARED_MESSAGES
+    assert set(INVALID_SETTING_MESSAGES.values()) <= SHARED_MESSAGES
     problems = unregistered_log_calls([root], SHARED_MESSAGES)
-    # The relay's refusal chooses between the registered literals above.
-    assert len(problems) == 1
-    assert problems[0].endswith("message is not a string literal")
-    assert "/relay/http.py:" in problems[0]
+    # The relay's refusal and its refused setting each choose between registered literals above.
+    assert all(problem.endswith("message is not a string literal") for problem in problems)
+    assert sorted(Path(problem.split(":", 1)[0]).name for problem in problems) == [
+        "http.py",
+        "service.py",
+    ]
 
 
 def test_the_audit_sees_every_logger_spelling_and_ignores_lookalikes(tmp_path):

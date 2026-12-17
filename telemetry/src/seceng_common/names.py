@@ -11,6 +11,11 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,99}\Z")
 ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,99}\Z")
 #: A relay registration's role, conversation or key name.
 ATTRIBUTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,99}\Z")
+#: The model key's name a relay records on every call (``OPENROUTER_KEY_NAME``).
+#: VMP stores it as a key usage ``KeyName`` (``[A-Za-z0-9_.-]{1,100}``) and as a
+#: transcript identity, which starts with a letter or digit: both accept every
+#: value this does.
+KEY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 #: What a name that fails its grammar is reported as.
 OTHER = "Other"
 
