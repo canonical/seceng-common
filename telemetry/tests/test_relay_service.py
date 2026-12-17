@@ -12,9 +12,15 @@ from pathlib import Path
 
 import pytest
 
+from seceng_common.names import ATTRIBUTION
 from seceng_common.relay.client import RelayClient, RelayClientError
 from seceng_common.relay.retention import SEVEN_DAYS_SECONDS
-from seceng_common.relay.service import ServiceConfigError, _report_health, parse_config
+from seceng_common.relay.service import (
+    INVALID_SETTING_MESSAGES,
+    ServiceConfigError,
+    _report_health,
+    parse_config,
+)
 
 
 @pytest.fixture
@@ -68,11 +74,47 @@ def test_configuration_needs_private_paths_and_explicit_bounds(tmp_path):
         ("SECENG_RELAY_HEALTH_FILE_ENABLED", "yes"),
     ):
         broken = dict(env, **{name: invalid})
-        with pytest.raises(ServiceConfigError):
+        with pytest.raises(ServiceConfigError) as refused:
             parse_config(broken)
+        assert refused.value.setting == name
     (tmp_path / "steps").chmod(0o755)
-    with pytest.raises(ServiceConfigError):
+    with pytest.raises(ServiceConfigError) as refused:
         parse_config(env)
+    assert refused.value.setting == "SECENG_RELAY_SPOOL_ROOT"
+
+
+@pytest.mark.parametrize("setting", INVALID_SETTING_MESSAGES)
+def test_every_setting_is_named_when_it_is_refused(tmp_path, setting):
+    assert INVALID_SETTING_MESSAGES[setting] == f"relay setting {setting} is invalid"
+    invalid = {
+        "OPENROUTER_API_KEY": "",
+        "OPENROUTER_KEY_NAME": "",
+        "SECENG_RELAY_SPOOL_ROOT": "relative",
+        "SECENG_RELAY_CONTROL_SOCKET": "relative",
+    }.get(setting, "invalid")
+    with pytest.raises(ServiceConfigError) as refused:
+        parse_config(dict(_environment(tmp_path), **{setting: invalid}))
+    assert refused.value.setting == setting
+
+
+@pytest.mark.parametrize(
+    "name", ["patching-staging", "patching-prod", "staging-worker", "team.key_2", "K" * 100]
+)
+def test_the_relay_takes_any_key_name_vmp_stores(tmp_path, name):
+    config = parse_config(dict(_environment(tmp_path), OPENROUTER_KEY_NAME=name))
+    assert config.key_name == name
+    # Every registration records it, so its capture must take it too.
+    assert ATTRIBUTION.fullmatch(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "-lead", "_lead", ".lead", "a b", "a/b", "a:b", "a@b", "k" * 101, "n\u00e4me", "a\n"],
+)
+def test_an_unsafe_key_name_is_refused_by_its_setting(tmp_path, name):
+    with pytest.raises(ServiceConfigError) as refused:
+        parse_config(dict(_environment(tmp_path), OPENROUTER_KEY_NAME=name))
+    assert refused.value.setting == "OPENROUTER_KEY_NAME"
 
 
 def test_a_root_worker_may_control_a_relay_running_as_its_own_user(tmp_path, monkeypatch):
@@ -206,9 +248,81 @@ def test_process_serves_control_sweeps_stale_spools_and_stops_on_sigterm(tmp_pat
             process.communicate(timeout=10)
 
 
-def test_process_reports_missing_configuration_without_leaking_secrets(tmp_path):
+def test_a_relay_with_its_own_key_name_starts_and_stops(tmp_path, short_control):
+    env = dict(_environment(tmp_path, short_control), OPENROUTER_KEY_NAME="staging-worker")
+    path = Path(short_control) / "control.sock"
+    process = subprocess.Popen(
+        [sys.executable, "-m", "seceng_common.relay.service"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not path.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert path.exists(), "relay did not start"
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)
+    assert process.returncode == 0 and stderr == ""
+    assert [json.loads(line)["message"] for line in stdout.splitlines()] == [
+        "relay service started",
+        "relay service stopped",
+    ]
+
+
+def test_a_relay_for_a_root_worker_reads_its_own_control_socket_as_up(tmp_path, short_control):
+    # The worker runs as root; the relay runs as this test's user, as its own service user does.
+    env = dict(
+        _environment(tmp_path, short_control),
+        SECENG_RELAY_ALLOWED_UID="0",
+        SECENG_RELAY_HEALTH_FILE_ENABLED="1",
+    )
+    health = Path(short_control) / "relay-health.json"
+    process = subprocess.Popen(
+        [sys.executable, "-m", "seceng_common.relay.service"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not health.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        report = json.loads(health.read_bytes())
+        # Two readiness checks: the first, and one after the next sweep.
+        time.sleep(1.5)
+        process.send_signal(signal.SIGTERM)
+        stdout, stderr = process.communicate(timeout=10)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)
+    assert report["preflight_ok"]
+    assert report["dependencies"] == {"control_socket": True, "spool": True}
+    assert process.returncode == 0 and stderr == ""
+    assert [json.loads(line)["message"] for line in stdout.splitlines()] == [
+        "relay service started",
+        "relay service stopped",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("SECENG_RELAY_QUEUE_SIZE", None), ("OPENROUTER_KEY_NAME", "fixture key/name")],
+)
+def test_process_names_an_invalid_setting_without_its_value(tmp_path, setting, value):
     env = _environment(tmp_path)
-    del env["SECENG_RELAY_QUEUE_SIZE"]
+    if value is None:
+        del env[setting]
+    else:
+        env[setting] = value
     result = subprocess.run(
         [sys.executable, "-m", "seceng_common.relay.service"],
         env=env,
@@ -218,9 +332,13 @@ def test_process_reports_missing_configuration_without_leaking_secrets(tmp_path)
         check=False,
     )
     assert result.returncode == 1
-    assert json.loads(result.stdout)["message"] == "relay service failed"
+    assert [json.loads(line)["message"] for line in result.stdout.splitlines()] == [
+        f"relay setting {setting} is invalid",
+        "relay service failed",
+    ]
     assert result.stderr == ""
     assert "fixture-private-credential" not in result.stdout
+    assert value is None or value not in result.stdout
 
 
 def test_process_recovers_socket_after_unclean_exit_without_replacing_live_service(

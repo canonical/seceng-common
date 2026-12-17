@@ -73,7 +73,7 @@ def test_a_failed_relation_update_names_the_relation_and_gives_jujus_reason(
     assert record.getMessage() == (
         f'Failed to update local service relation server/{relation.id} data: ERROR permission denied (fixture)'
     )
-    assert record.exc_info is not None and isinstance(record.exc_info[1], ops.ModelError)
+    assert record.exc_info and isinstance(record.exc_info[1], ops.ModelError)
 
 
 def test_invalid_requirer_data_names_the_unit_and_fields_but_not_the_values(
