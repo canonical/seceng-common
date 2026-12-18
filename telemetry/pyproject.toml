@@ -10,7 +10,7 @@ dependencies = []
 seceng-relay = "seceng_common.relay.service:main"
 
 [project.optional-dependencies]
-relay = ["httpx>=0.27,<0.29"]
+relay = ["httpx>=0.29,<0.30"]
 s3 = ["boto3>=1.35,<2"]
 sentry = ["sentry-sdk>=1.45,<3"]
 tracing = [
@@ -40,7 +40,7 @@ dev = [
     "opentelemetry-sdk>=1.45.2,<2",
     "opentelemetry-exporter-otlp-proto-common>=1.45.2,<2",
     "temporalio>=1.8,<2",
-    "httpx>=0.27,<0.29",
+    "httpx>=0.29,<0.30",
 ]
 
 [build-system]
